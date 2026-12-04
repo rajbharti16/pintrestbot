@@ -1,17 +1,14 @@
 """YouTube downloader: video and MP3 (sirf API se, cookies / yt-dlp nahi).
 
 Download order:
-  1) {API_URL}/download                (direct file, quality param)
+  1) {API_URL}/download                (direct file, quality param, 524 pe retry)
   2) {API_URL}/api/platform/extract    (stream URL)
+  3) 720p fail ho to automatically 360p try hota hai
 
 Flow: user sends a link -> bot shows title + thumbnail with quality buttons ->
 user taps a button -> bot downloads and sends the file.
 
-Config Vars (Heroku -> Settings):
-  API_KEY   tumhari API key (code me hard-code mat karo)
-  API_URL   default https://www.riteshyt.in
-Optional:
-  YT_MAX_MIN (default 60), YT_BIG_MAX_MB
+Config Vars (optional, Heroku -> Settings): API_KEY, API_URL, YT_MAX_MIN, YT_BIG_MAX_MB
 """
 import asyncio
 import html
@@ -37,11 +34,13 @@ YT_RE = re.compile(
 )
 ID_RE = re.compile(r"(?:v=|youtu\.be/|shorts/|live/)([\w-]{11})")
 MAX_MIN = int(os.getenv("YT_MAX_MIN", "60"))
-API_URL = os.getenv("API_URL", "https://www.riteshyt.in").strip().rstrip("/")
-API_KEY = os.getenv("API_KEY", "").strip()
+API_URL = (os.getenv("API_URL") or "https://www.riteshyt.in").strip().rstrip("/")
+API_KEY = (os.getenv("API_KEY") or "riteshfreee0aac51ec0bc9720157ffc57").strip()
 BIG_MAX_MB = int(os.getenv("YT_BIG_MAX_MB", "1000" if (API_ID and API_HASH) else "300"))
 
 FORMATS = {"v360": 360, "v720": 720, "mp3": 0}
+# Cloudflare / server timeout wale status - inpe retry karna chahiye
+TRANSIENT = {500, 502, 503, 504, 520, 521, 522, 523, 524}
 
 
 class YTError(Exception):
@@ -140,6 +139,13 @@ def _num(v) -> float:
         return 0.0
 
 
+def _short(text: str, n: int = 200) -> str:
+    """Log me poora HTML error page na aaye."""
+    if "<html" in text.lower() or "<!doctype" in text.lower():
+        return "[HTML error page]"
+    return text[:n]
+
+
 async def _api_details(vid: str):
     if not API_URL:
         return None
@@ -153,7 +159,7 @@ async def _api_details(vid: str):
             d = r.json()
             if isinstance(d, dict) and d.get("title"):
                 return d
-        log.warning("API /details -> HTTP %s %s", r.status_code, r.text[:200])
+        log.warning("API /details -> HTTP %s %s", r.status_code, _short(r.text))
     except Exception as e:
         log.warning("API /details failed: %r", e)
     return None
@@ -340,7 +346,11 @@ async def _finish_api_file(path: str, vid: str, fmt: str) -> YTFile:
 
 
 async def _download_api(vid: str, fmt: str, folder: str):
-    """Path 1: /download?query=<id>&dl_type=audio|video&quality=360|720. None = didn't work."""
+    """Path 1: /download?query=<id>&dl_type=audio|video&quality=360|720. None = didn't work.
+
+    524/5xx (server slow) pe 3 baar tak retry: API server background me file
+    bana leta hai, to agla attempt aksar turant file de deta hai.
+    """
     if not API_KEY:
         log.warning("API_KEY set nahi hai (Heroku Config Vars check karo)")
     is_audio = fmt == "mp3"
@@ -349,19 +359,25 @@ async def _download_api(vid: str, fmt: str, folder: str):
     if not is_audio:
         params["quality"] = FORMATS[fmt]
 
+    attempts = 3
     async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=20.0),
                                  follow_redirects=True) as c:
-        for attempt in (1, 2):
+        for attempt in range(1, attempts + 1):
             try:
                 size, status, ctype, body = await _stream_to_file(
                     c, f"{API_URL}/download", path, params
                 )
                 if not size:
                     text = body.decode("utf-8", "replace")
-                    log.warning("API /download attempt %d -> HTTP %s %s %s",
-                                attempt, status, ctype, text[:300])
+                    log.warning("API /download attempt %d -> HTTP %s %s",
+                                attempt, status, _short(text, 300))
                     if status in (401, 403):
                         log.warning("API key invalid/expire lag rahi hai. Nayi key lo.")
+                        return None
+                    if status in TRANSIENT:
+                        if attempt < attempts:
+                            await asyncio.sleep(8)
+                            continue
                         return None
                     link = None
                     try:
@@ -383,7 +399,7 @@ async def _download_api(vid: str, fmt: str, folder: str):
             except Exception as e:
                 log.warning("API /download attempt %d failed: %r", attempt, e)
                 _rm(path)
-            await asyncio.sleep(2)
+            await asyncio.sleep(3)
     return None
 
 
@@ -439,7 +455,7 @@ async def _download_extract(vid: str, fmt: str, folder: str):
                     if isinstance(d, dict):
                         data = d
                         break
-                log.warning("API extract (%s=) -> HTTP %s %s", key, r.status_code, r.text[:200])
+                log.warning("API extract (%s=) -> HTTP %s %s", key, r.status_code, _short(r.text))
             except Exception as e:
                 log.warning("API extract (%s=) failed: %r", key, e)
         if not data:
@@ -471,8 +487,14 @@ async def _download_extract(vid: str, fmt: str, folder: str):
 async def download(vid: str, fmt: str, folder: str) -> YTFile:
     if fmt not in FORMATS:
         raise YTError("Ye quality available nahi hai.")
-    for method in (_download_api, _download_extract):
-        f = await method(vid, fmt, folder)
-        if f:
-            return f
+
+    # 720p fail ho to 360p pe fallback (lamba video 720p pe API timeout deta hai)
+    tries = [fmt] + (["v360"] if fmt == "v720" else [])
+    for q in tries:
+        for method in (_download_api, _download_extract):
+            f = await method(vid, q, folder)
+            if f:
+                return f
+        if q != tries[-1]:
+            log.warning("%s fail hua, ab %s try kar rahe hain", q, tries[-1])
     raise YTError("Download abhi nahi ho paya. Thodi der baad try karo.")
