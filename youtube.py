@@ -1,14 +1,20 @@
 """YouTube downloader: video and MP3 (sirf API se, cookies / yt-dlp nahi).
 
-Download order (jo pehle chale wo jaldi file de):
-  1) {API_URL}/api/platform/extract    (stream URL turant, 100s timeout nahi)
-  2) {API_URL}/download                (server file banata hai, 524 pe retry)
-  3) 720p fail ho to automatically 360p
+Download order (har quality ke liye):
+  1) api.riteshyt.in/download            (asli API host, Cloudflare 100s limit nahi)
+  2) api.riteshyt.in/downloads/{key}/youtube.com/{id}.mp4|mp3  (direct alias)
+  3) www.riteshyt.in/download            (portal host, backup)
+  4) /api/musicbot/play/{id}             (sirf MP3)
+  5) /api/platform/extract               (last fallback)
+  6) 720p fail ho to automatically 360p
 
 Progress: download(vid, fmt, folder, progress=make_progress(edit_fn))
   edit_fn = async function jo status message ka text edit kare.
 
-Config Vars (optional): API_KEY, API_URL, YT_MAX_MIN, YT_BIG_MAX_MB
+Config Vars (optional): API_KEY, API_URL, YT_MAX_MIN, YT_BIG_MAX_MB, YT_WAIT_SEC
+
+Flow: prefetch=true (server background me file banaye) -> /download poll karo,
+524 aaye to dobara (file tab tak cache me aa jati hai) -> stream + progress.
 """
 import asyncio
 import html
@@ -35,8 +41,15 @@ YT_RE = re.compile(
 )
 ID_RE = re.compile(r"(?:v=|youtu\.be/|shorts/|live/)([\w-]{11})")
 MAX_MIN = int(os.getenv("YT_MAX_MIN", "60"))
-API_URL = (os.getenv("API_URL") or "https://www.riteshyt.in").strip().rstrip("/")
-API_KEY = (os.getenv("API_KEY") or "riteshfreee0aac51ec0bc9720157ffc57").strip()
+_env_url = (os.getenv("API_URL") or "").strip().rstrip("/")
+# api.riteshyt.in asli API host hai (docs: Base Production URL); www sirf portal hai
+BASES = list(dict.fromkeys(
+    u for u in ("https://api.riteshyt.in", _env_url, "https://www.riteshyt.in") if u
+))
+API_URL = BASES[0]
+API_KEY = (os.getenv("API_KEY") or "riteshpermanent_6e2e564b3b37175d82acfce7").strip()
+# server ko file banane ke liye kitna wait karna hai (524 pe retry), seconds
+WAIT_SEC = int(os.getenv("YT_WAIT_SEC", "420"))
 BIG_MAX_MB = int(os.getenv("YT_BIG_MAX_MB", "1000" if (API_ID and API_HASH) else "300"))
 
 FORMATS = {"v360": 360, "v720": 720, "mp3": 0}
@@ -179,7 +192,7 @@ def _abs_api_url(url: str) -> str:
     if url.startswith("/"):
         url = urljoin(API_URL + "/", url.lstrip("/"))
     parsed = urlparse(url)
-    if parsed.netloc == urlparse(API_URL).netloc and API_KEY:
+    if "riteshyt.in" in parsed.netloc and API_KEY:
         query = parse_qs(parsed.query, keep_blank_values=True)
         if not query.get("api_key"):
             query["api_key"] = [API_KEY]
@@ -421,61 +434,121 @@ async def _finish_api_file(path: str, vid: str, fmt: str) -> YTFile:
     )
 
 
-async def _download_api(vid: str, fmt: str, folder: str, progress=None):
-    """/download?query=<id>&dl_type=audio|video&quality=360|720. None = didn't work."""
-    is_audio = fmt == "mp3"
-    path = os.path.join(folder, f"{vid}.{'mp3' if is_audio else 'mp4'}")
-    params = _api_params(query=vid, dl_type="audio" if is_audio else "video")
-    if not is_audio:
-        params["quality"] = FORMATS[fmt]
+async def _fetch_direct(url, params, vid, fmt, folder, progress, attempts, ext, tag,
+                        max_wait=0):
+    """Ek direct URL se file kheencho. 524/5xx/timeout pe retry (max_wait sec tak).
 
-    attempts = 2
+    Server file background me banata rehta hai, isliye agla attempt aksar
+    cache se turant file de deta hai. None = didn't work.
+    """
+    path = os.path.join(folder, f"{vid}.{ext}")
+    stage = f"⬇️ Downloading {LABEL[fmt]}"
+    wait_stage = f"🛠 Server {LABEL[fmt]} bana raha hai, wait karo"
+    t0 = time.monotonic()
+    errors = 0
     async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=20.0),
                                  follow_redirects=True) as c:
         for attempt in range(1, attempts + 1):
+            if attempt > 1 and max_wait and time.monotonic() - t0 > max_wait:
+                break
             try:
                 size, status, ctype, body = await _stream_to_file(
-                    c, f"{API_URL}/download", path, params, progress,
-                    stage=f"⬇️ Downloading {LABEL[fmt]}",
-                    wait_stage=f"🛠 Server {LABEL[fmt]} bana raha hai ({attempt}/{attempts})",
+                    c, url, path, params, progress, stage=stage, wait_stage=wait_stage,
                 )
                 if not size:
                     text = body.decode("utf-8", "replace")
-                    log.warning("API /download attempt %d -> HTTP %s %s",
-                                attempt, status, _short(text, 300))
+                    log.warning("API %s attempt %d -> HTTP %s %s",
+                                tag, attempt, status, _short(text, 300))
                     if status in (401, 403):
-                        log.warning("API key invalid/expire lag rahi hai.")
+                        log.warning("API key invalid/expire. Nayi key lo.")
                         return None
                     if status in TRANSIENT:
-                        if attempt < attempts:
-                            await asyncio.sleep(5)
-                            continue
-                        return None
+                        await asyncio.sleep(4)
+                        continue
                     link = None
                     try:
                         link = _find_link(json.loads(text))
                     except Exception:
                         pass
-                    if link:
-                        link = _abs_api_url(link)
-                        log.info("API JSON link mila: %s", link[:120])
-                        size, status, ctype, body = await _stream_to_file(
-                            c, link, path, None, progress,
-                            stage=f"⬇️ Downloading {LABEL[fmt]}",
-                        )
+                    if not link:
+                        return None
+                    link = _abs_api_url(link)
+                    log.info("API JSON link mila: %s", link[:120])
+                    size, status, ctype, body = await _stream_to_file(
+                        c, link, path, None, progress, stage=stage,
+                    )
                 if size >= 10_000:
                     return await _finish_api_file(path, vid, fmt)
                 if size:
-                    log.warning("API /download sirf %d bytes mile", size)
+                    log.warning("API %s sirf %d bytes mile", tag, size)
                 _rm(path)
             except YTError:
                 _rm(path)
                 raise
-            except Exception as e:
-                log.warning("API /download attempt %d failed: %r", attempt, e)
+            except httpx.ConnectError as e:
+                log.warning("API %s connect fail: %r", tag, e)
                 _rm(path)
+                return None
+            except Exception as e:
+                errors += 1
+                log.warning("API %s attempt %d failed: %r", tag, attempt, e)
+                _rm(path)
+                if errors >= 4:
+                    return None
             await asyncio.sleep(3)
     return None
+
+
+async def _prefetch(vid, fmt):
+    """prefetch=true: server ko batao file banana shuru kare (AloneMusic wala trick)."""
+    is_audio = fmt == "mp3"
+    params = _api_params(query=vid, dl_type="audio" if is_audio else "video",
+                         prefetch="true")
+    if not is_audio:
+        params["quality"] = FORMATS[fmt]
+    try:
+        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as c:
+            await c.get(f"{API_URL}/download", params=params)
+    except Exception:
+        pass  # timeout normal hai, server background me chalta rehta hai
+
+
+async def _download_api(vid, fmt, folder, progress=None, base=None, attempts=2,
+                        max_wait=0):
+    """{base}/download?query=<id>&dl_type=audio|video&quality=360|720"""
+    base = base or API_URL
+    is_audio = fmt == "mp3"
+    params = _api_params(query=vid, dl_type="audio" if is_audio else "video")
+    if not is_audio:
+        params["quality"] = FORMATS[fmt]
+    return await _fetch_direct(f"{base}/download", params, vid, fmt, folder, progress,
+                               attempts, "mp3" if is_audio else "mp4",
+                               f"download@{base[8:]}", max_wait)
+
+
+async def _download_primary(vid, fmt, folder, progress=None):
+    await _prog(progress, f"🚀 {LABEL[fmt]} ki request bhej raha hoon...")
+    await _prefetch(vid, fmt)
+    return await _download_api(vid, fmt, folder, progress, BASES[0], 99, WAIT_SEC)
+
+
+async def _download_alias(vid, fmt, folder, progress=None):
+    """/downloads/{api_key}/youtube.com/{vid}.mp3|mp4?quality=..."""
+    if not API_KEY:
+        return None
+    is_audio = fmt == "mp3"
+    ext = "mp3" if is_audio else "mp4"
+    params = None if is_audio else {"quality": FORMATS[fmt]}
+    return await _fetch_direct(f"{API_URL}/downloads/{API_KEY}/youtube.com/{vid}.{ext}",
+                               params, vid, fmt, folder, progress, 1, ext, "alias")
+
+
+async def _download_musicbot(vid, fmt, folder, progress=None):
+    """MP3 ke liye fast audio redirect."""
+    if fmt != "mp3":
+        return None
+    return await _fetch_direct(f"{API_URL}/api/musicbot/play/{vid}", _api_params(),
+                               vid, fmt, folder, progress, 1, "mp3", "musicbot")
 
 
 def _pick_format(data: dict, fmt: str):
@@ -567,10 +640,18 @@ async def download(vid: str, fmt: str, folder: str, progress=None) -> YTFile:
     if fmt not in FORMATS:
         raise YTError("Ye quality available nahi hai.")
 
+    def methods(q):
+        yield lambda: _download_primary(vid, q, folder, progress)
+        yield lambda: _download_alias(vid, q, folder, progress)
+        for b in BASES[1:]:
+            yield lambda b=b: _download_api(vid, q, folder, progress, b, 1)
+        yield lambda: _download_musicbot(vid, q, folder, progress)
+        yield lambda: _download_extract(vid, q, folder, progress)
+
     tries = [fmt] + (["v360"] if fmt == "v720" else [])
     for q in tries:
-        for method in (_download_extract, _download_api):
-            f = await method(vid, q, folder, progress)
+        for make in methods(q):
+            f = await make()
             if f:
                 return f
         if q != tries[-1]:
