@@ -35,7 +35,7 @@ YT_RE = re.compile(
 ID_RE = re.compile(r"(?:v=|youtu\.be/|shorts/|live/)([\w-]{11})")
 MAX_MIN = int(os.getenv("YT_MAX_MIN", "60"))
 API_URL = (os.getenv("API_URL") or "https://www.riteshyt.in").strip().rstrip("/")
-API_KEY = (os.getenv("API_KEY") or "riteshfreee0aac51ec0bc9720157ffc57").strip()
+API_KEY = (os.getenv("API_KEY") or "riteshfree3d5f55ef2e9470975ee9e88d").strip()
 BIG_MAX_MB = int(os.getenv("YT_BIG_MAX_MB", "1000" if (API_ID and API_HASH) else "300"))
 
 FORMATS = {"v360": 360, "v720": 720, "mp3": 0}
