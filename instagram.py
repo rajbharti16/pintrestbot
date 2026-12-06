@@ -21,6 +21,7 @@ Config Vars (Heroku -> Settings -> Config Vars):
 requirements.txt: httpx, yt-dlp
 """
 import asyncio
+import html as _html
 import json
 import logging
 import os
@@ -391,6 +392,77 @@ async def _from_ytdlp(url: str, folder: str, canonical: str) -> Optional[IGResul
     return IGResult(items=items[:MAX_ITEMS], title=title, url=canonical, total=len(items))
 
 
+# ---------------------------------------------------------------- method 2b: public embed page (bina login, photos/carousel)
+def _find_key(obj, key):
+    if isinstance(obj, dict):
+        if key in obj:
+            return obj[key]
+        for v in obj.values():
+            r = _find_key(v, key)
+            if r is not None:
+                return r
+    elif isinstance(obj, list):
+        for v in obj:
+            r = _find_key(v, key)
+            if r is not None:
+                return r
+    return None
+
+
+def _embed_parse(page: str):
+    """-> (title, [(kind, url), ...])"""
+    m = re.search(r'"contextJSON"\s*:\s*"((?:[^"\\]|\\.)*)"', page)
+    if m:
+        try:
+            ctx = json.loads(json.loads('"' + m.group(1) + '"'))
+            sm = _find_key(ctx, "shortcode_media")
+            if isinstance(sm, dict):
+                edges = (sm.get("edge_sidecar_to_children") or {}).get("edges") or []
+                nodes = [e.get("node") or {} for e in edges] or [sm]
+                out = []
+                for n in nodes:
+                    if n.get("is_video") and n.get("video_url"):
+                        out.append(("video", n["video_url"]))
+                    elif n.get("display_url"):
+                        out.append(("photo", n["display_url"]))
+                cap = ((sm.get("edge_media_to_caption") or {}).get("edges") or [{}])[0]
+                title = ((cap.get("node") or {}).get("text") or "").strip().split("\n")[0]
+                if out:
+                    return title, out
+        except Exception as e:
+            log.info("embed contextJSON parse failed: %r", e)
+    out = []
+    for u in re.findall(r'class="EmbeddedMediaImage"[^>]*?src="([^"]+)"', page):
+        out.append(("photo", _html.unescape(u)))
+    vm = re.search(r'"video_url"\s*:\s*"([^"]+)"', page)
+    if vm:
+        out.insert(0, ("video", json.loads('"' + vm.group(1) + '"')))
+    return "", out
+
+
+async def _from_embed(code: str, folder: str, canonical: str) -> Optional[IGResult]:
+    try:
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True,
+                                     headers={"User-Agent": UA_WEB, "Accept-Language": "en-US"}) as c:
+            r = await c.get(f"https://www.instagram.com/p/{code}/embed/captioned/")
+        if r.status_code != 200:
+            log.warning("embed HTTP %s", r.status_code)
+            return None
+        title, media = _embed_parse(r.text)
+    except Exception as e:
+        log.warning("embed failed: %r", e)
+        return None
+    if not media:
+        log.warning("embed: koi media nahi mila (page badal gaya ya post public nahi)")
+        return None
+    res = IGResult(title=title, url=canonical, total=len(media))
+    for i, (kind, u) in enumerate(media[:MAX_ITEMS]):
+        got = await _download_file(u, folder, i, kind)
+        if got:
+            res.items.append(got)
+    return res if res.items else None
+
+
 # ---------------------------------------------------------------- method 3: riteshyt extract API
 def _pick_from_formats(formats) -> Optional[str]:
     best, best_score = None, None
@@ -488,6 +560,13 @@ async def fetch_instagram(url: str, folder: str, all_slides: bool = False) -> IG
     # 2) yt-dlp (stories ke liye nahi)
     if kind in ("post", "other"):
         res = await _from_ytdlp(url, folder, canonical)
+        if res:
+            return res
+        _clear(folder)
+
+    # 2b) public embed page (photos / carousel, bina login)
+    if kind == "post":
+        res = await _from_embed(key, folder, canonical)
         if res:
             return res
         _clear(folder)
