@@ -1,705 +1,533 @@
+"""instagram.py - Instagram reels / photos / carousels / stories downloader.
+
+bot.py ke saath exact match:
+    from instagram import IG_RE, IGError, IGSessionError, fetch_instagram
+    ig.set_dead_hook(fn)          # session dead hone pe owner ko DM
+    await ig.watchdog_once()      # har ghante session check
+    res = await fetch_instagram(link, folder, all_slides=False)
+    res.items[i].kind / .path ,  res.title ,  res.url ,  res.total
+
+Download order:
+  1) Instagram API + session  (sirf agar IG_SESSIONID / IG_COOKIES set ho)
+       -> photos, carousel (saari slides), stories, PRIVATE posts (jo account follow karta ho)
+  2) yt-dlp                   (public reels / videos, bina login)
+  3) api.riteshyt.in /api/platform/extract   (last fallback)
+
+Config Vars (Heroku -> Settings -> Config Vars):
+  IG_SESSIONID   = browser cookie 'sessionid' ki value   (sabse simple)
+  IG_COOKIES     = (optional) poori cookie file: Netscape text / JSON / "a=b; c=d"
+  API_URL, API_KEY  (optional, fallback ke liye)
+
+requirements.txt: httpx, yt-dlp
+"""
 import asyncio
-import html
+import json
 import logging
 import os
 import re
-import shutil
-import tempfile
 import time
+from dataclasses import dataclass, field
+from typing import List, Optional
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
 
-from config import BOT_TOKEN, CHANNEL_URL, MAX_FILE_MB, MAX_PARALLEL, OWNER_IDS, OWNER_URL, eid, em
-import youtube as yt
-from bigupload import BigUploader
-from broadcast import Broadcaster
-import instagram as ig
-from instagram import IG_RE, IGError, IGSessionError, fetch_instagram
-from pinterest import ID_RE, PIN_RE, PinError, download, fetch_media
-from tg import Tg, TgError, btn
+import httpx
+import yt_dlp
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-logging.getLogger("httpx").setLevel(logging.WARNING)  # URLs contain the bot token
+try:
+    from config import MAX_FILE_MB
+except Exception:  # standalone test
+    MAX_FILE_MB = 50
+
 log = logging.getLogger("pinbot")
 
-tg = Tg(BOT_TOKEN)
-BUILD = "2026-11-14-yt-api-v1"  # shows in the logs so you can confirm which code is deployed
-bc = Broadcaster(tg)
-big = BigUploader()
-BOT = {"username": ""}
-sem = asyncio.Semaphore(MAX_PARALLEL)
+# ---------------------------------------------------------------- config
+API_URL = os.getenv("API_URL", "https://api.riteshyt.in").rstrip("/")
+API_KEY = os.getenv("API_KEY", "riteshfreee0aac51ec0bc9720157ffc57").strip()
+MAX_ITEMS = 10  # carousel me max itni files bhejo
+
+IG_RE = re.compile(
+    r"https?://(?:www\.)?instagram\.com/"
+    r"(?:(?:[\w.]+/)?(?:p|reel|reels|tv)/[\w-]+"
+    r"|stories/[\w.]+/\d+"
+    r"|share/(?:p|reel|r)/[\w-]+)"
+    r"[^\s]*",
+    re.I,
+)
+
+VIDEO_EXT = (".mp4", ".mov", ".webm", ".mkv")
+PHOTO_EXT = (".jpg", ".jpeg", ".png", ".webp")
+
+UA_APP = (
+    "Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; samsung; "
+    "SM-G991B; o1s; exynos2100; en_US; 458229237)"
+)
+UA_WEB = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
+IG_HEADERS = {"User-Agent": UA_APP, "X-IG-App-ID": "567067343352427", "Accept-Language": "en-US"}
 
 
-# ---------- texts & keyboards ----------
-def start_text(name: str = "") -> str:
-    hi = html.escape(name) if name else "dost"
-    return (
-        f"{em('pin', '📌')} <b>Media Downloader Bot</b>\n\n"
-        f"Hey <b>{hi}</b> {em('fire', '🔥')}\n"
-        f"Instagram, Pinterest ya YouTube ka link bhejo, main turant video / photo "
-        f"download karke de dunga.\n\n"
-        f"<blockquote>"
-        f"{em('ok', '✅')} <b>Instagram</b> — Reels, Posts, Stories\n"
-        f"{em('ok', '✅')} <b>Pinterest</b> — Video, Photo, GIF (bina audio ka option bhi)\n"
-        f"{em('ok', '✅')} <b>YouTube</b> — Video (360p / 720p) aur MP3\n"
-        f"{em('ok', '✅')} <b>Groups</b> — link daalo, video turant aa jayegi"
-        f"</blockquote>\n\n"
-        f"{em('link', '🔗')} <i>Bas link paste karo, baaki mujh par chhodo!</i>"
-    )
+class IGError(Exception):
+    """User ko dikhane layak error message."""
 
 
-def help_text() -> str:
-    return (
-        f"{em('help', '❓')} <b>Kaise use kare</b>\n\n"
-        f"1. Instagram ya Pinterest me post / reel / pin kholo\n"
-        f"2. <b>Share → Copy link</b> dabao\n"
-        f"3. Link yaha (ya group me) bhej do\n\n"
-        f"{em('ok', '✅')} Video, photo, GIF aur carousel support hain.\n"
-        f"🔇 Pinterest video ke neeche <b>No Audio</b> button se bina music ki video mil jayegi.\n"
-        f"{em('warn', '⚠️')} Story ke liye bot owner ko Instagram session set karna padta hai."
-    )
+class IGSessionError(IGError):
+    """Instagram session expire / logout / challenge."""
 
 
-def start_kb() -> dict:
-    rows = []
-    if BOT["username"]:
-        rows.append([btn(
-            "Add me to your Group",
-            url=f"https://t.me/{BOT['username']}?startgroup=true",
-            style="success", emoji_id=eid("fire"),
-        )])
-    rows.append([btn("How to use", cb="help", style="primary", emoji_id=eid("help"))])
-    extra = []
-    if OWNER_URL:
-        extra.append(btn("Owner", url=OWNER_URL, style="success", emoji_id=eid("owner")))
-    if CHANNEL_URL:
-        extra.append(btn("Channel", url=CHANNEL_URL, style="primary", emoji_id=eid("channel")))
-    if extra:
-        rows.append(extra)
-    return {"inline_keyboard": rows}
+@dataclass
+class IGItem:
+    kind: str  # "video" | "photo"
+    path: str
 
 
-def help_kb() -> dict:
-    return {"inline_keyboard": [[btn("Back", cb="back", style="primary", emoji_id=eid("back"))]]}
+@dataclass
+class IGResult:
+    items: List[IGItem] = field(default_factory=list)
+    title: str = ""
+    url: str = ""
+    total: int = 0
 
 
-def result_kb(pin_url: str, uid=None, mute_id=None) -> dict:
-    rows = [
-        [
-            btn("Open Pin", url=pin_url, style="primary", emoji_id=eid("link")),
-            btn("Delete", cb=f"del:{uid}" if uid else "del", style="danger", emoji_id=eid("delete")),
-        ]
-    ]
-    if mute_id:  # sirf Pinterest video pe: bina audio wala version
-        rows.append([btn("🔇 No Audio", cb=f"pinmute:{mute_id}:{uid or 0}", style="success")])
-    return {"inline_keyboard": rows}
-
-
-# ---------- handlers ----------
-async def on_message(m: dict):
-    chat_id = m["chat"]["id"]
-    text = m.get("text") or m.get("caption") or ""
-    if (m.get("from") or {}).get("is_bot"):
-        return
-    uid = (m.get("from") or {}).get("id")
-    # links hidden behind normal text (hyperlinks) live in the entities
-    for e in (m.get("entities") or []) + (m.get("caption_entities") or []):
-        if e.get("type") == "text_link" and e.get("url"):
-            text += "\n" + e["url"]
-
-    await bc.track(m)  # remember users / groups for broadcast
-    if await bc.handle(m):  # /broadcast, /stats (owner only)
-        return
-
-    # helper: send a premium emoji to the bot and it replies with its id
-    ids = [
-        e["custom_emoji_id"]
-        for e in (m.get("entities") or [])
-        if e.get("type") == "custom_emoji"
-    ]
-    if ids:
-        await tg.call(
-            "sendMessage", chat_id=chat_id, parse_mode="HTML",
-            text="\n".join(f"<code>{i}</code>" for i in ids),
-        )
-        return
-
-    if text.startswith(("/start", "/help")):
-        await tg.call(
-            "sendMessage", chat_id=chat_id,
-            text=start_text((m.get("from") or {}).get("first_name", "")),
-            parse_mode="HTML", reply_markup=start_kb(),
-        )
-        return
-
-    yt_match = yt.YT_RE.search(text)
-    if yt_match:
-        await handle_youtube(m, yt_match.group(0))
-        return
-
-    ig_match = IG_RE.search(text)
-    if ig_match:
-        await handle_instagram(m, ig_match.group(0))
-        return
-
-    match = PIN_RE.search(text)
-    if not match:
-        if m["chat"]["type"] == "private":
-            await tg.call(
-                "sendMessage", chat_id=chat_id, parse_mode="HTML",
-                text=f"{em('warn', '⚠️')} Instagram, Pinterest ya YouTube ka valid link bhejo.",
-            )
-        return
-
-    wait = await tg.call(
-        "sendMessage", chat_id=chat_id, parse_mode="HTML",
-        reply_parameters={"message_id": m["message_id"]},
-        text=f"{em('load', '⏳')} <b>Processing...</b>",
-    )
-    tmp = tempfile.mkdtemp(prefix="pin_")
-    try:
-        async with sem:
-            media = await fetch_media(match.group(0))
-            path = await download(media, tmp)
-
-        caption = f"{em('ok', '✅')} <b>Downloaded</b>"
-        if media.title:
-            caption += f"\n{html.escape(media.title[:200])}"
-
-        method, field = {
-            "video": ("sendVideo", "video"),
-            "photo": ("sendPhoto", "photo"),
-            "gif": ("sendAnimation", "animation"),
-        }[media.kind]
-        if media.kind == "photo" and os.path.getsize(path) > 10 * 1024 * 1024:
-            method, field = "sendDocument", "document"  # sendPhoto limit is 10MB
-
-        # video pe "No Audio" button lagao (pin id callback_data me jayegi)
-        mute_id = None
-        if media.kind == "video":
-            idm = ID_RE.search(media.pin_url)
-            mute_id = idm.group(1) if idm else None
-
-        extra = {"supports_streaming": True} if media.kind == "video" else {}
-        send_args = dict(
-            chat_id=chat_id, caption=caption, parse_mode="HTML",
-            reply_markup=result_kb(media.pin_url, uid, mute_id),
-            reply_parameters={"message_id": m["message_id"]},
-        )
+# ---------------------------------------------------------------- session / cookies
+def _parse_cookies(raw: str) -> dict:
+    raw = (raw or "").strip()
+    out: dict = {}
+    if not raw:
+        return out
+    if raw[0] in "[{":  # JSON (browser extension export)
         try:
-            await tg.call(method, file=(field, path), **send_args, **extra)
-        except TgError:
-            if method == "sendDocument":
-                raise
-            # e.g. bad photo dimensions/format -> send as a file instead
-            await tg.call("sendDocument", file=("document", path), **send_args)
-    except (PinError, TgError) as e:
-        await tg.call(
-            "sendMessage", chat_id=chat_id, parse_mode="HTML",
-            text=f"{em('err', '❌')} {html.escape(str(e))}",
-        )
-    except Exception:
-        log.exception("download failed")
-        await tg.call(
-            "sendMessage", chat_id=chat_id, parse_mode="HTML",
-            text=f"{em('err', '❌')} Kuch gadbad ho gayi, thodi der baad try karo.",
-        )
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-        try:
-            await tg.call("deleteMessage", chat_id=chat_id, message_id=wait["message_id"])
-        except TgError:
-            pass
-
-
-async def send_muted_pin(c: dict, msg: dict, data: str):
-    """'No Audio' button: same pin dobara download karke audio hata ke bhejo."""
-    try:
-        _, pid, owner = data.split(":")
-    except ValueError:
-        return
-    if not pid.isdigit():
-        return
-    chat_id, mid = msg["chat"]["id"], msg["message_id"]
-    uid = int(owner) or None
-    pin_url = f"https://www.pinterest.com/pin/{pid}/"
-
-    # button hata do taaki dobara click na ho
-    try:
-        await tg.call(
-            "editMessageReplyMarkup", chat_id=chat_id, message_id=mid,
-            reply_markup=result_kb(pin_url, uid),
-        )
-    except TgError:
-        pass
-
-    wait = await tg.call(
-        "sendMessage", chat_id=chat_id, parse_mode="HTML",
-        reply_parameters={"message_id": mid, "allow_sending_without_reply": True},
-        text=f"{em('load', '⏳')} <b>Bina audio wali video ban rahi hai...</b>",
-    )
-    tmp = tempfile.mkdtemp(prefix="pinmute_")
-    try:
-        async with sem:
-            media = await fetch_media(pin_url)
-            if media.kind != "video":
-                raise PinError("Is pin me video nahi hai.")
-            path = await download(media, tmp, mute=True)
-
-        caption = f"{em('ok', '✅')} <b>Downloaded</b> (🔇 No Audio)"
-        if media.title:
-            caption += f"\n{html.escape(media.title[:200])}"
-        send_args = dict(
-            chat_id=chat_id, caption=caption, parse_mode="HTML",
-            reply_markup=result_kb(pin_url, uid),
-            reply_parameters={"message_id": mid, "allow_sending_without_reply": True},
-        )
-        try:
-            await tg.call("sendVideo", file=("video", path), supports_streaming=True, **send_args)
-        except TgError:
-            await tg.call("sendDocument", file=("document", path), **send_args)
-    except (PinError, TgError) as e:
-        await tg.call(
-            "sendMessage", chat_id=chat_id, parse_mode="HTML",
-            text=f"{em('err', '❌')} {html.escape(str(e))}",
-        )
-        try:  # fail hua to button wapas laao
-            await tg.call(
-                "editMessageReplyMarkup", chat_id=chat_id, message_id=mid,
-                reply_markup=result_kb(pin_url, uid, pid),
-            )
-        except TgError:
-            pass
-    except Exception:
-        log.exception("pinterest mute failed")
-        await tg.call(
-            "sendMessage", chat_id=chat_id, parse_mode="HTML",
-            text=f"{em('err', '❌')} Kuch gadbad ho gayi, thodi der baad try karo.",
-        )
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-        try:
-            await tg.call("deleteMessage", chat_id=chat_id, message_id=wait["message_id"])
-        except TgError:
-            pass
-
-
-async def send_media(chat_id, kind, path, caption, markup, reply_to):
-    method, field = ("sendVideo", "video") if kind == "video" else ("sendPhoto", "photo")
-    if kind == "photo" and os.path.getsize(path) > 10 * 1024 * 1024:
-        method, field = "sendDocument", "document"
-    args = dict(
-        chat_id=chat_id, caption=caption, parse_mode="HTML",
-        reply_markup=markup, reply_parameters={"message_id": reply_to},
-    )
-    extra = {"supports_streaming": True} if kind == "video" else {}
-    try:
-        await tg.call(method, file=(field, path), **args, **extra)
-    except TgError:
-        if method == "sendDocument":
-            raise
-        await tg.call("sendDocument", file=("document", path), **args)
-
-
-_ig_notice = {"t": 0.0}
-
-
-async def notify_ig_session_dead(reason=None):
-    """DM the owner(s) at most once every 6 hours."""
-    if time.time() - _ig_notice["t"] < 6 * 3600:
-        return
-    _ig_notice["t"] = time.time()
-    if reason == "challenge":
-        text = ("Instagram ne account pe verification (challenge) maanga hai.\n\n"
-                "Us dummy account ko browser ya phone me kholo aur 'This was me' confirm karo. "
-                "Phir naya login do: Heroku -> Settings -> Config Vars me IG_COOKIES "
-                "(ya IG_SESSIONID) update karo.")
-    else:
-        text = None
-    for oid in OWNER_IDS:
-        try:
-            await tg.call(
-                "sendMessage", chat_id=oid,
-                text=text or "Instagram session logout / expire ho gaya.\n\n"
-                     "Abhi public reels bina login ke try hongi, par stories band hain.\n"
-                     "Naya login do: Heroku -> Settings -> Config Vars me IG_COOKIES "
-                     "(ya IG_SESSIONID) update karo. Dyno khud restart ho jayega.",
-            )
-        except TgError:
-            pass
-
-
-async def ig_watchdog():
-    """Every hour: check the Instagram session so the owner hears about a logout early."""
-    await asyncio.sleep(30)
-    while True:
-        try:
-            await ig.watchdog_once()
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                data = data.get("cookies") or [data]
+            for c in data:
+                if isinstance(c, dict) and c.get("name"):
+                    out[c["name"]] = str(c.get("value", ""))
+            if out:
+                return out
         except Exception:
-            log.exception("instagram watchdog failed")
-        await asyncio.sleep(3600)
-
-
-bg_tasks = []
-
-
-async def handle_instagram(m: dict, link: str):
-    chat_id = m["chat"]["id"]
-    uid = (m.get("from") or {}).get("id")
-    wait = await tg.call(
-        "sendMessage", chat_id=chat_id, parse_mode="HTML",
-        reply_parameters={"message_id": m["message_id"]},
-        text=f"{em('load', '⏳')} <b>Processing...</b>",
-    )
-    tmp = tempfile.mkdtemp(prefix="ig_")
-    try:
-        async with sem:
-            res = await fetch_instagram(link, tmp)
-
-        caption = f"{em('ok', '✅')} <b>Downloaded</b>"
-        if res.title:
-            caption += f"\n{html.escape(res.title[:200])}"
-
-        kb = result_kb(res.url, uid)
-        code = re.search(r"instagram\.com/(?:p|tv)/([\w-]+)", res.url)
-        if res.total > 1 and len(res.items) == 1 and code and "img_index" not in res.url:
-            caption += f"\n<i>Is post me {res.total} photos hain, sirf pehli bheji hai.</i>"
-            kb["inline_keyboard"].append([btn(
-                f"All {min(res.total, 10)} photos", cb=f"igall:{code.group(1)}:{uid or 0}",
-                style="success", emoji_id=eid("ok"),
-            )])
-
-        last = len(res.items) - 1
-        for i, item in enumerate(res.items):
-            # caption + buttons only on the last item
-            await send_media(
-                chat_id, item.kind, item.path,
-                caption if i == last else None,
-                kb if i == last else None,
-                m["message_id"],
-            )
-    except (IGError, TgError) as e:
-        if isinstance(e, IGSessionError):
-            await notify_ig_session_dead()
-        await tg.call(
-            "sendMessage", chat_id=chat_id, parse_mode="HTML",
-            text=f"{em('err', '❌')} {html.escape(str(e))}",
-        )
-    except Exception:
-        log.exception("instagram download failed")
-        await tg.call(
-            "sendMessage", chat_id=chat_id, parse_mode="HTML",
-            text=f"{em('err', '❌')} Kuch gadbad ho gayi, thodi der baad try karo.",
-        )
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-        try:
-            await tg.call("deleteMessage", chat_id=chat_id, message_id=wait["message_id"])
-        except TgError:
             pass
+    if "\t" in raw:  # Netscape cookies.txt
+        for line in raw.splitlines():
+            line = line.strip()
+            if line.startswith("#HttpOnly_"):
+                line = line[len("#HttpOnly_"):]
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 7:
+                out[parts[5]] = parts[6]
+        if out:
+            return out
+    for chunk in raw.replace("\n", ";").split(";"):  # "a=b; c=d"
+        if "=" in chunk:
+            k, v = chunk.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
 
 
-async def handle_youtube(m: dict, link: str):
-    chat_id = m["chat"]["id"]
-    wait = await tg.call(
-        "sendMessage", chat_id=chat_id, parse_mode="HTML",
-        reply_parameters={"message_id": m["message_id"]},
-        text=f"{em('load', '⏳')} <b>Video info la raha hu...</b>",
-    )
+def _load_cookies() -> dict:
+    c = _parse_cookies(os.getenv("IG_COOKIES", ""))
+    for env, name in (("IG_SESSIONID", "sessionid"), ("IG_CSRFTOKEN", "csrftoken"),
+                      ("IG_DS_USER_ID", "ds_user_id")):
+        v = (os.getenv(env) or "").strip()
+        if v:
+            c[name] = v
+    sid = c.get("sessionid", "")
+    if ":" in sid:  # decoded paste -> encode
+        c["sessionid"] = sid.replace(":", "%3A")
+    return c
+
+
+COOKIES = _load_cookies()
+HAS_SESSION = bool(COOKIES.get("sessionid"))
+
+
+def _write_cookiefile(folder: str) -> Optional[str]:
+    if not HAS_SESSION:
+        return None
+    path = os.path.join(folder, ".cookies.txt")
+    exp = int(time.time()) + 365 * 24 * 3600
+    lines = ["# Netscape HTTP Cookie File"]
+    for k, v in COOKIES.items():
+        lines.append(f".instagram.com\tTRUE\t/\tTRUE\t{exp}\t{k}\t{v}")
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    return path
+
+
+# ---------------------------------------------------------------- dead hook + watchdog
+_dead_hook = None
+
+
+def set_dead_hook(fn) -> None:
+    global _dead_hook
+    _dead_hook = fn
+
+
+async def _fire_dead_hook(reason: Optional[str]) -> None:
+    if not _dead_hook:
+        return
     try:
-        async with sem:
-            info = await yt.get_info(link)
-        text = yt.menu_text(info)
-        reply = {"message_id": m["message_id"], "allow_sending_without_reply": True}
-        try:
-            if not info.thumbnail:
-                raise TgError("no thumbnail")
-            await tg.call(
-                "sendPhoto", chat_id=chat_id, photo=info.thumbnail, caption=text,
-                parse_mode="HTML", reply_markup=yt.menu_kb(info.id), reply_parameters=reply,
-            )
-        except TgError:
-            await tg.call(
-                "sendMessage", chat_id=chat_id, text=text, parse_mode="HTML",
-                reply_markup=yt.menu_kb(info.id), reply_parameters=reply,
-            )
-    except (yt.YTError, TgError) as e:
-        await tg.call(
-            "sendMessage", chat_id=chat_id, parse_mode="HTML",
-            text=f"{em('err', '❌')} {html.escape(str(e))}",
-        )
-    except Exception:
-        log.exception("youtube info failed")
-        await tg.call(
-            "sendMessage", chat_id=chat_id, parse_mode="HTML",
-            text=f"{em('err', '❌')} Kuch gadbad ho gayi, thodi der baad try karo.",
-        )
-    finally:
-        try:
-            await tg.call("deleteMessage", chat_id=chat_id, message_id=wait["message_id"])
-        except TgError:
-            pass
-
-
-async def send_big(chat_id, f, link, clicker_id, reply_to, wait_id) -> bool:
-    """Send one big file (>50MB) via MTProto. Returns False if it didn't work."""
-    try:
-        await tg.call(
-            "editMessageText", chat_id=chat_id, message_id=wait_id, parse_mode="HTML",
-            text=f"{em('load', '⏳')} <b>Badi file upload ho rahi hai, kuch minute lag sakte hain...</b>",
-        )
-    except TgError:
-        pass
-    try:
-        sent_id = await big.send(
-            chat_id, f.path, f.kind, f.title, f.uploader,
-            f.duration, f.width, f.height, reply_to,
-        )
+        res = _dead_hook(reason)
+        if asyncio.iscoroutine(res):
+            await res
     except Exception as e:
-        log.warning("MTProto upload failed (%s), falling back to parts", e)
-        return False
-    try:  # pretty caption + coloured buttons through the normal Bot API
-        await tg.call(
-            "editMessageCaption", chat_id=chat_id, message_id=sent_id, parse_mode="HTML",
-            caption=f"{em('ok', '✅')} <b>{html.escape(f.title[:200])}</b>",
-            reply_markup=result_kb(link, clicker_id),
-        )
-    except TgError as e:
-        log.info("caption edit failed: %s", e)
-    return True
+        log.warning("dead hook failed: %r", e)
 
 
-async def youtube_download(c: dict, msg: dict, data: str):
-    try:
-        _, fmt, vid = data.split(":")
-    except ValueError:
+async def watchdog_once() -> None:
+    """Session zinda hai ya nahi. Mara hua mile to owner ko DM (bot.py hook se)."""
+    if not HAS_SESSION:
         return
-    chat_id, mid = msg["chat"]["id"], msg["message_id"]
-    if fmt == "x":  # cancel
-        await tg.call("deleteMessage", chat_id=chat_id, message_id=mid)
-        return
-    if fmt not in yt.FORMATS or not re.fullmatch(r"[\w-]{11}", vid):
-        return
-
-    link = f"https://www.youtube.com/watch?v={vid}"
-    label = {"v360": "360p video", "v720": "720p video", "mp3": "MP3"}[fmt]
-    # lock the buttons so it is not clicked twice
     try:
-        await tg.call("editMessageReplyMarkup", chat_id=chat_id, message_id=mid,
-                      reply_markup={"inline_keyboard": []})
-    except TgError:
-        pass
-    wait = await tg.call(
-        "sendMessage", chat_id=chat_id, parse_mode="HTML",
-        reply_parameters={"message_id": mid},
-        text=f"{em('load', '⏳')} <b>{label} download ho rahi hai...</b>",
-    )
-    orig = (msg.get("reply_to_message") or {}).get("message_id")
-    reply = {"message_id": orig, "allow_sending_without_reply": True} if orig else None
-    tmp = tempfile.mkdtemp(prefix="yt_")
-    try:
-        async with sem:
-            f = await yt.download(vid, fmt, tmp)
+        async with httpx.AsyncClient(timeout=30, cookies=COOKIES, headers=IG_HEADERS) as c:
+            r = await c.get("https://i.instagram.com/api/v1/accounts/current_user/?edit=true")
+    except Exception as e:
+        log.info("ig watchdog network error: %r", e)
+        return
+    low = r.text.lower()
+    if "challenge" in low or "checkpoint" in low:
+        await _fire_dead_hook("challenge")
+    elif r.status_code in (401, 403) or "login_required" in low:
+        await _fire_dead_hook(None)
+    else:
+        log.info("ig watchdog: session OK (HTTP %s)", r.status_code)
 
-        sent_big = False
-        if os.path.getsize(f.path) > MAX_FILE_MB * 1024 * 1024 and big.enabled:
-            sent_big = await send_big(
-                chat_id, f, link, c["from"]["id"], orig, wait["message_id"]
-            )
 
-        # without MTProto, bots can upload max ~50MB per file -> bigger ones go out in parts
-        if sent_big:
-            parts = []
-        elif os.path.getsize(f.path) > MAX_FILE_MB * 1024 * 1024:
-            try:
-                await tg.call(
-                    "editMessageText", chat_id=chat_id, message_id=wait["message_id"],
-                    parse_mode="HTML",
-                    text=f"{em('load', '⏳')} <b>File badi hai, parts me bhej raha hu...</b>",
-                )
-            except TgError:
-                pass
-            parts = await yt.split_file(f.path, tmp, f.duration)
-        else:
-            parts = [f.path]
-
-        for i, part in enumerate(parts, 1):
-            single = len(parts) == 1
-            caption = f"{em('ok', '✅')} <b>{html.escape(f.title[:200])}</b>"
-            if not single:
-                caption += f"\n<b>Part {i}/{len(parts)}</b>"
-            args = dict(
-                chat_id=chat_id, parse_mode="HTML", reply_parameters=reply, caption=caption,
-                reply_markup=result_kb(link, c["from"]["id"]) if i == len(parts) else None,
-            )
-            if f.kind == "audio":
-                await tg.call(
-                    "sendAudio", file=("audio", part), title=f.title[:60],
-                    performer=f.uploader[:60],
-                    duration=(f.duration or None) if single else None, **args,
-                )
-            else:
-                try:
-                    await tg.call(
-                        "sendVideo", file=("video", part),
-                        duration=(f.duration or None) if single else None,
-                        width=f.width or None, height=f.height or None,
-                        supports_streaming=True, **args,
-                    )
-                except TgError:
-                    await tg.call("sendDocument", file=("document", part), **args)
-        await tg.call("deleteMessage", chat_id=chat_id, message_id=mid)
-    except (yt.YTError, TgError) as e:
-        await tg.call(
-            "sendMessage", chat_id=chat_id, parse_mode="HTML",
-            text=f"{em('err', '❌')} {html.escape(str(e))}",
-        )
-        try:  # bring the buttons back so the user can try another quality
-            await tg.call("editMessageReplyMarkup", chat_id=chat_id, message_id=mid,
-                          reply_markup=yt.menu_kb(vid))
-        except TgError:
-            pass
-    except Exception:
-        log.exception("youtube download failed")
-        await tg.call(
-            "sendMessage", chat_id=chat_id, parse_mode="HTML",
-            text=f"{em('err', '❌')} Kuch gadbad ho gayi, thodi der baad try karo.",
-        )
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+# ---------------------------------------------------------------- url helpers
+async def _normalize(url: str) -> str:
+    url = url.strip()
+    if "/share/" in url:  # share link -> asli link
         try:
-            await tg.call("deleteMessage", chat_id=chat_id, message_id=wait["message_id"])
-        except TgError:
-            pass
-
-
-async def send_all_slides(msg: dict, data: str):
-    chat_id, mid = msg["chat"]["id"], msg["message_id"]
-    try:
-        _, code, owner = data.split(":")
-    except ValueError:
-        return
-    link = f"https://www.instagram.com/p/{code}/"
-    try:  # remove the button so it is not clicked twice
-        await tg.call(
-            "editMessageReplyMarkup", chat_id=chat_id, message_id=mid,
-            reply_markup=result_kb(link, int(owner) or None),
-        )
-    except TgError:
-        pass
-    wait = await tg.call(
-        "sendMessage", chat_id=chat_id, parse_mode="HTML",
-        reply_parameters={"message_id": mid},
-        text=f"{em('load', '⏳')} <b>Processing...</b>",
-    )
-    tmp = tempfile.mkdtemp(prefix="ig_")
-    try:
-        async with sem:
-            res = await fetch_instagram(link, tmp, all_slides=True)
-        for item in res.items[1:]:  # first one was already sent
-            await send_media(chat_id, item.kind, item.path, None, None, mid)
-    except (IGError, TgError) as e:
-        await tg.call(
-            "sendMessage", chat_id=chat_id, parse_mode="HTML",
-            text=f"{em('err', '❌')} {html.escape(str(e))}",
-        )
-    except Exception:
-        log.exception("instagram all-slides failed")
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-        try:
-            await tg.call("deleteMessage", chat_id=chat_id, message_id=wait["message_id"])
-        except TgError:
-            pass
-
-
-async def on_callback(c: dict):
-    msg = c.get("message") or {}
-    chat_id, mid = msg.get("chat", {}).get("id"), msg.get("message_id")
-    data = c.get("data")
-    is_del = (data or "").startswith("del")
-    if not is_del:
-        await tg.call("answerCallbackQuery", callback_query_id=c["id"])
-    if not chat_id:
-        return
-    if is_del:
-        owner = int(data.split(":")[1]) if ":" in data else None
-        clicker = c["from"]["id"]
-        allowed = owner is None or clicker == owner
-        if not allowed and msg["chat"]["type"] != "private":
-            try:
-                member = await tg.call("getChatMember", chat_id=chat_id, user_id=clicker)
-                allowed = member.get("status") in ("creator", "administrator")
-            except TgError:
-                allowed = False
-        if allowed:
-            await tg.call("answerCallbackQuery", callback_query_id=c["id"])
-            await tg.call("deleteMessage", chat_id=chat_id, message_id=mid)
-        else:
-            await tg.call(
-                "answerCallbackQuery", callback_query_id=c["id"], show_alert=True,
-                text="Sirf link bhejne wala ya admin delete kar sakta hai.",
-            )
-    elif data and data.startswith("pinmute:"):
-        await send_muted_pin(c, msg, data)
-    elif data and data.startswith("yt:"):
-        await youtube_download(c, msg, data)
-    elif data and data.startswith("igall:"):
-        await send_all_slides(msg, data)
-    elif data == "help":
-        await tg.call(
-            "editMessageText", chat_id=chat_id, message_id=mid,
-            text=help_text(), parse_mode="HTML", reply_markup=help_kb(),
-        )
-    elif data == "back":
-        await tg.call(
-            "editMessageText", chat_id=chat_id, message_id=mid,
-            text=start_text(c["from"].get("first_name", "")),
-            parse_mode="HTML", reply_markup=start_kb(),
-        )
-
-
-async def safe(coro):
-    try:
-        await coro
-    except Exception:
-        log.exception("handler error")
-
-
-async def main():
-    me = await tg.call("getMe")
-    BOT["username"] = me["username"]
-    try:
-        await big.start()
-    except Exception:
-        log.exception("MTProto uploader failed to start, big files will go in parts")
-    await tg.call("deleteWebhook")
-    log.info("Started as @%s (build %s)", me["username"], BUILD)
-    ig.set_dead_hook(notify_ig_session_dead)
-    bg_tasks.append(asyncio.create_task(ig_watchdog()))
-    offset = 0
-    while True:
-        try:
-            updates = await tg.call(
-                "getUpdates", offset=offset, timeout=30,
-                allowed_updates=["message", "callback_query", "my_chat_member"],
-            )
+            async with httpx.AsyncClient(timeout=20, follow_redirects=True,
+                                         headers={"User-Agent": UA_WEB}) as c:
+                r = await c.get(url)
+            url = str(r.url)
         except Exception as e:
-            if "Conflict" in str(e):
-                log.warning("Is bot token ka doosra instance bhi chal raha hai (Conflict). "
-                            "Doosra band karo; 10 sec baad dobara try karunga.")
-                await asyncio.sleep(10)
-            else:
-                log.warning("getUpdates failed: %r", e)
-                await asyncio.sleep(3)
+            log.warning("share link resolve failed: %r", e)
+    p = urlparse(url)
+    return urlunparse((p.scheme or "https", p.netloc, p.path, "", "", ""))
+
+
+def _parse(url: str):
+    """-> ("post", shortcode, "p|reel|tv") | ("story", media_id, "") | ("other", "", "")"""
+    parts = [x for x in urlparse(url).path.split("/") if x]
+    if "stories" in parts:
+        i = parts.index("stories")
+        if len(parts) > i + 2 and parts[i + 1] != "highlights" and parts[i + 2].isdigit():
+            return "story", parts[i + 2], ""
+        return "other", "", ""
+    for tag in ("p", "reel", "reels", "tv"):
+        if tag in parts:
+            i = parts.index(tag)
+            if len(parts) > i + 1:
+                return "post", parts[i + 1], "reel" if tag in ("reel", "reels") else tag
+    return "other", "", ""
+
+
+_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+
+def _shortcode_to_id(code: str) -> int:
+    if len(code) > 28:  # private post ke lambe shortcodes
+        code = code[:-28]
+    n = 0
+    for ch in code:
+        n = n * 64 + _ALPHABET.index(ch)
+    return n
+
+
+def _clear(folder: str) -> None:
+    for name in os.listdir(folder):
+        p = os.path.join(folder, name)
+        if os.path.isfile(p):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------- file download
+async def _download_file(url: str, folder: str, idx: int, hint: str = "") -> Optional[IGItem]:
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=20.0),
+                                     follow_redirects=True,
+                                     headers={"User-Agent": UA_WEB}) as c:
+            async with c.stream("GET", url) as r:
+                if r.status_code != 200:
+                    log.warning("file fetch HTTP %s", r.status_code)
+                    return None
+                ctype = r.headers.get("content-type", "").lower()
+                base = urlparse(url).path.lower()
+                if "video" in ctype or base.endswith(VIDEO_EXT):
+                    kind, ext = "video", ".mp4"
+                elif "image" in ctype or base.endswith(PHOTO_EXT):
+                    kind = "photo"
+                    ext = ".png" if "png" in ctype or base.endswith(".png") else (
+                        ".webp" if "webp" in ctype or base.endswith(".webp") else ".jpg")
+                elif hint in ("video", "photo"):
+                    kind, ext = hint, (".mp4" if hint == "video" else ".jpg")
+                else:
+                    return None
+                path = os.path.join(folder, f"ig_{idx:02d}{ext}")
+                limit = MAX_FILE_MB * 1024 * 1024
+                size = 0
+                with open(path, "wb") as f:
+                    async for chunk in r.aiter_bytes(262144):
+                        size += len(chunk)
+                        if kind == "video" and size > limit:
+                            f.close()
+                            os.remove(path)
+                            raise IGError(f"Video {MAX_FILE_MB}MB se badi hai, Telegram bot bhej nahi sakta.")
+                        f.write(chunk)
+                if size < 1000:
+                    os.remove(path)
+                    return None
+                return IGItem(kind, path)
+    except IGError:
+        raise
+    except Exception as e:
+        log.warning("file fetch failed: %r", e)
+        return None
+
+
+# ---------------------------------------------------------------- method 1: Instagram API + session
+async def _api_media(media_id) -> dict:
+    async with httpx.AsyncClient(timeout=30, follow_redirects=True,
+                                 cookies=COOKIES, headers=IG_HEADERS) as c:
+        r = await c.get(f"https://i.instagram.com/api/v1/media/{media_id}/info/")
+    low = r.text.lower()
+    if r.status_code == 200:
+        items = (r.json() or {}).get("items") or []
+        if items:
+            return items[0]
+        raise IGError("Post nahi mili.")
+    if "challenge" in low or "checkpoint" in low:
+        await _fire_dead_hook("challenge")
+        raise IGSessionError("Instagram account pe verification maanga hai.")
+    if r.status_code in (401, 403) or "login_required" in low:
+        raise IGSessionError("Instagram session expire ho gaya hai.")
+    if r.status_code in (400, 404):
+        raise IGError("Post nahi mili, delete ho gayi, ya ye account us private profile ko follow nahi karta.")
+    raise IGError(f"Instagram API error (HTTP {r.status_code}).")
+
+
+def _node_url(node: dict):
+    vv = node.get("video_versions") or []
+    if vv:
+        best = max(vv, key=lambda v: (v.get("width") or 0) * (v.get("height") or 0))
+        return "video", best.get("url")
+    cands = (node.get("image_versions2") or {}).get("candidates") or []
+    if cands:
+        best = max(cands, key=lambda v: (v.get("width") or 0) * (v.get("height") or 0))
+        return "photo", best.get("url")
+    return None, None
+
+
+async def _from_api(media_id, folder: str, canonical: str) -> IGResult:
+    item = await _api_media(media_id)
+    nodes = item.get("carousel_media") or [item]
+    caption = ((item.get("caption") or {}).get("text") or "").strip().split("\n")[0]
+    res = IGResult(title=caption, url=canonical, total=len(nodes))
+    for i, node in enumerate(nodes[:MAX_ITEMS]):
+        kind, url = _node_url(node)
+        if not url:
             continue
-        for u in updates:
-            offset = u["update_id"] + 1
-            if "message" in u:
-                asyncio.create_task(safe(on_message(u["message"])))
-            elif "callback_query" in u:
-                asyncio.create_task(safe(on_callback(u["callback_query"])))
-            elif "my_chat_member" in u:
-                asyncio.create_task(safe(bc.membership(u["my_chat_member"])))
+        got = await _download_file(url, folder, i, kind)
+        if got:
+            res.items.append(got)
+    return res
 
 
+# ---------------------------------------------------------------- method 2: yt-dlp
+def _ytdlp_sync(url: str, folder: str, cookiefile: Optional[str]):
+    opts = {
+        "outtmpl": os.path.join(folder, "yd_%(autonumber)02d.%(ext)s"),
+        "format": "best[ext=mp4]/best",
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": False,
+        "socket_timeout": 30,
+        "retries": 3,
+    }
+    if cookiefile:
+        opts["cookiefile"] = cookiefile
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+    title = ""
+    if isinstance(info, dict):
+        title = ((info.get("description") or info.get("title") or "").strip().split("\n")[0])
+    return title
+
+
+async def _from_ytdlp(url: str, folder: str, canonical: str) -> Optional[IGResult]:
+    loop = asyncio.get_running_loop()
+    cookiefile = _write_cookiefile(folder)
+    try:
+        title = await loop.run_in_executor(None, _ytdlp_sync, url, folder, cookiefile)
+    except Exception as e:
+        log.warning("yt-dlp failed: %s", str(e)[:300])
+        return None
+    finally:
+        if cookiefile:
+            try:
+                os.remove(cookiefile)
+            except OSError:
+                pass
+    items = []
+    for name in sorted(os.listdir(folder)):
+        full = os.path.join(folder, name)
+        low = name.lower()
+        if low.endswith(VIDEO_EXT):
+            if os.path.getsize(full) > MAX_FILE_MB * 1024 * 1024:
+                raise IGError(f"Video {MAX_FILE_MB}MB se badi hai, Telegram bot bhej nahi sakta.")
+            items.append(IGItem("video", full))
+        elif low.endswith(PHOTO_EXT):
+            items.append(IGItem("photo", full))
+    if not items:
+        return None
+    return IGResult(items=items[:MAX_ITEMS], title=title, url=canonical, total=len(items))
+
+
+# ---------------------------------------------------------------- method 3: riteshyt extract API
+def _pick_from_formats(formats) -> Optional[str]:
+    best, best_score = None, None
+    for f in formats or []:
+        if not isinstance(f, dict) or not f.get("url"):
+            continue
+        typ = str(f.get("type") or "").lower()
+        m = re.search(r"(\d{3,4})\s*p", str(f.get("quality") or f.get("format_id") or ""), re.I)
+        h = int(m.group(1)) if m else int(f.get("height") or 0)
+        score = (typ == "video", f.get("has_audio") is not False, h, float(f.get("bitrate") or 0))
+        if best_score is None or score > best_score:
+            best, best_score = f["url"], score
+    return best
+
+
+def _api_urls(data: dict) -> List[str]:
+    nodes = None
+    for key in ("items", "medias", "media", "carousel", "slides", "results", "children"):
+        v = data.get(key)
+        if isinstance(v, list) and v and all(isinstance(x, dict) for x in v):
+            nodes = v
+            break
+    urls = []
+    for n in nodes or [data]:
+        u = _pick_from_formats(n.get("formats")) or n.get("download_url") or n.get("url")
+        if isinstance(u, str) and u and u not in urls:
+            urls.append(u)
+    return urls
+
+
+def _abs_api_url(u: str) -> str:
+    if u.startswith("/"):
+        u = urljoin(API_URL + "/", u.lstrip("/"))
+    p = urlparse(u)
+    if p.netloc == urlparse(API_URL).netloc and API_KEY:
+        q = parse_qs(p.query, keep_blank_values=True)
+        if not q.get("api_key"):
+            q["api_key"] = [API_KEY]
+            u = urlunparse(p._replace(query=urlencode(q, doseq=True)))
+    return u
+
+
+async def _from_extract(url: str, folder: str, canonical: str) -> Optional[IGResult]:
+    try:
+        async with httpx.AsyncClient(timeout=60, follow_redirects=True) as c:
+            r = await c.get(f"{API_URL}/api/platform/extract",
+                            params={"url": url, "api_key": API_KEY} if API_KEY else {"url": url})
+        if r.status_code != 200:
+            log.warning("extract HTTP %s %s", r.status_code, r.text[:200])
+            return None
+        data = r.json()
+    except Exception as e:
+        log.warning("extract failed: %r", e)
+        return None
+    if not isinstance(data, dict) or data.get("success") is False:
+        return None
+    hint = "video" if str(data.get("media_type") or "").lower() == "video" else "photo"
+    urls = _api_urls(data)
+    res = IGResult(title=str(data.get("title") or ""), url=canonical, total=len(urls))
+    for i, u in enumerate(urls[:MAX_ITEMS]):
+        got = await _download_file(_abs_api_url(u), folder, i, hint)
+        if got:
+            res.items.append(got)
+    return res if res.items else None
+
+
+# ---------------------------------------------------------------- public
+async def fetch_instagram(url: str, folder: str, all_slides: bool = False) -> IGResult:
+    """Carousel me hamesha saari slides (max 10) aati hain, all_slides sirf compatibility ke liye."""
+    os.makedirs(folder, exist_ok=True)
+    url = await _normalize(url)
+    kind, key, path_kind = _parse(url)
+    canonical = f"https://www.instagram.com/{path_kind}/{key}/" if kind == "post" else url
+
+    session_err: Optional[IGError] = None
+    last_err: Optional[IGError] = None
+
+    # 1) Instagram API + session
+    if HAS_SESSION and kind in ("post", "story"):
+        try:
+            media_id = key if kind == "story" else _shortcode_to_id(key)
+            res = await _from_api(media_id, folder, canonical)
+            if res.items:
+                return res
+        except IGSessionError as e:
+            session_err = e
+        except IGError as e:
+            last_err = e
+        except ValueError:
+            pass  # shortcode decode nahi hua
+        except Exception:
+            log.exception("instagram api failed")
+        _clear(folder)
+
+    # 2) yt-dlp (stories ke liye nahi)
+    if kind in ("post", "other"):
+        res = await _from_ytdlp(url, folder, canonical)
+        if res:
+            return res
+        _clear(folder)
+
+    # 3) riteshyt extract API
+    res = await _from_extract(url, folder, canonical)
+    if res:
+        return res
+    _clear(folder)
+
+    if session_err:
+        raise session_err
+    if last_err:
+        raise last_err
+    if kind == "story":
+        raise IGError("Story download nahi hui. Story ke liye bot owner ko Instagram session set karna padta hai.")
+    if HAS_SESSION:
+        raise IGError("Download nahi ho paya. Post delete ho gayi ho ya ye account us private profile ko follow nahi karta.")
+    raise IGError("Download nahi ho paya. Agar post private hai to bot owner ko Instagram session (IG_SESSIONID) set karna padega.")
+
+
+# ---------------------------------------------------------------- standalone test
 if __name__ == "__main__":
-    asyncio.run(main())
+    import sys
+    import tempfile
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    if len(sys.argv) < 2:
+        print("Usage: python instagram.py <instagram_url>")
+        sys.exit(1)
+
+    async def _t():
+        tmp = tempfile.mkdtemp(prefix="igtest_")
+        print("session:", "YES" if HAS_SESSION else "NO")
+        try:
+            res = await fetch_instagram(sys.argv[1], tmp)
+            print("title:", res.title, "| total:", res.total)
+            for it in res.items:
+                print(it.kind, it.path, os.path.getsize(it.path), "bytes")
+        except IGError as e:
+            print("IGError:", e)
+
+    asyncio.run(_t())
