@@ -8,10 +8,11 @@ bot.py ke saath exact match:
     res.items[i].kind / .path ,  res.title ,  res.url ,  res.total
 
 Download order (Posts / Reels / Photos):
-  1) yt-dlp (BINA session)                -> public reels / videos
-  2) Public embed / OG (BINA session)     -> public photos / carousels
-  3) api.riteshyt.in /api/platform/extract -> API fallback (BINA session)
-  4) Instagram API + session              -> sirf last fallback (private posts / stories)
+  1) yt-dlp (BINA session)                  -> public reels / videos
+  2) Public embed page (BINA session)       -> public photos / full carousel
+  3) api.riteshyt.in /api/platform/extract  -> API fallback (BINA session, full carousel)
+  4) OpenGraph tags (BINA session)          -> single photo/video fallback
+  5) Instagram API + session                -> sirf last fallback (private posts / stories)
 
 Config Vars (Heroku -> Settings -> Config Vars):
   IG_SESSIONID   = browser cookie 'sessionid' ki value   (sirf private posts / stories ke liye)
@@ -28,7 +29,7 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
 
 import httpx
@@ -198,7 +199,7 @@ async def watchdog_once() -> None:
         log.info("ig watchdog: session OK (HTTP %s)", r.status_code)
 
 
-# ---------------------------------------------------------------- url helpers
+# ---------------------------------------------------------------- url & json helpers
 async def _normalize(url: str) -> str:
     url = url.strip()
     if "/share/" in url:  # share link -> asli link
@@ -249,6 +250,24 @@ def _clear(folder: str) -> None:
                 os.remove(p)
             except OSError:
                 pass
+
+
+def _node_url(node: dict) -> Tuple[Optional[str], Optional[str]]:
+    vv = node.get("video_versions") or []
+    if vv:
+        best = max(vv, key=lambda v: (v.get("width") or 0) * (v.get("height") or 0))
+        if best.get("url"):
+            return "video", best["url"]
+    if node.get("is_video") and node.get("video_url"):
+        return "video", node["video_url"]
+    cands = (node.get("image_versions2") or {}).get("candidates") or []
+    if cands:
+        best = max(cands, key=lambda v: (v.get("width") or 0) * (v.get("height") or 0))
+        if best.get("url"):
+            return "photo", best["url"]
+    if node.get("display_url"):
+        return "photo", node["display_url"]
+    return None, None
 
 
 # ---------------------------------------------------------------- file download
@@ -345,7 +364,7 @@ async def _from_ytdlp(url: str, folder: str, canonical: str, use_cookies: bool =
     return IGResult(items=items[:MAX_ITEMS], title=title, url=canonical, total=len(items))
 
 
-# ---------------------------------------------------------------- method 2: public embed page (BINA session, photos/carousel)
+# ---------------------------------------------------------------- method 2: public embed page (BINA session, full carousel)
 def _find_key(obj, key):
     if isinstance(obj, dict):
         if key in obj:
@@ -362,28 +381,68 @@ def _find_key(obj, key):
     return None
 
 
-def _embed_parse(page: str):
+def _embed_parse(page: str) -> Tuple[str, List[Tuple[str, str]]]:
     """-> (title, [(kind, url), ...])"""
+    def _extract_from_sm(sm: dict):
+        edges = (sm.get("edge_sidecar_to_children") or {}).get("edges") or []
+        if edges:
+            nodes = [e.get("node") or {} for e in edges]
+        elif isinstance(sm.get("carousel_media"), list) and sm["carousel_media"]:
+            nodes = sm["carousel_media"]
+        else:
+            nodes = [sm]
+        out = []
+        for n in nodes:
+            if not isinstance(n, dict):
+                continue
+            k, u = _node_url(n)
+            if k and u:
+                out.append((k, u))
+        cap_edges = (sm.get("edge_media_to_caption") or {}).get("edges") or []
+        if cap_edges:
+            title = ((cap_edges[0].get("node") or {}).get("text") or "").strip().split("\n")[0]
+        else:
+            title = ((sm.get("caption") or {}).get("text") or "").strip().split("\n")[0]
+        return title, out
+
+    # 1) Purana contextJSON format
     m = re.search(r'"contextJSON"\s*:\s*"((?:[^"\\]|\\.)*)"', page)
     if m:
         try:
             ctx = json.loads(json.loads('"' + m.group(1) + '"'))
-            sm = _find_key(ctx, "shortcode_media")
+            sm = _find_key(ctx, "shortcode_media") or _find_key(ctx, "xdt_shortcode_media")
             if isinstance(sm, dict):
-                edges = (sm.get("edge_sidecar_to_children") or {}).get("edges") or []
-                nodes = [e.get("node") or {} for e in edges] or [sm]
-                out = []
-                for n in nodes:
-                    if n.get("is_video") and n.get("video_url"):
-                        out.append(("video", n["video_url"]))
-                    elif n.get("display_url"):
-                        out.append(("photo", n["display_url"]))
-                cap = ((sm.get("edge_media_to_caption") or {}).get("edges") or [{}])[0]
-                title = ((cap.get("node") or {}).get("text") or "").strip().split("\n")[0]
+                title, out = _extract_from_sm(sm)
                 if out:
                     return title, out
         except Exception as e:
             log.info("embed contextJSON parse failed: %r", e)
+
+    # 2) Naya Polaris/React embed (<script type="application/json">)
+    for blob in re.findall(r'<script[^>]+type="application/json"[^>]*>(.*?)</script>', page, re.S):
+        if "shortcode_media" not in blob and "carousel_media" not in blob:
+            continue
+        try:
+            data = json.loads(blob)
+        except Exception:
+            continue
+        sm = _find_key(data, "shortcode_media") or _find_key(data, "xdt_shortcode_media")
+        if isinstance(sm, dict):
+            title, out = _extract_from_sm(sm)
+            if out:
+                return title, out
+        cm = _find_key(data, "carousel_media")
+        if isinstance(cm, list) and cm:
+            out = []
+            for n in cm:
+                if isinstance(n, dict):
+                    k, u = _node_url(n)
+                    if k and u:
+                        out.append((k, u))
+            if out:
+                return "", out
+
+    # 3) Regex fallback
     out = []
 
     def _unesc(v: str) -> str:
@@ -433,7 +492,101 @@ async def _from_embed(code: str, folder: str, canonical: str) -> Optional[IGResu
     return res if res.items else None
 
 
-# ---------------------------------------------------------------- method 2b: OpenGraph tags (BINA session)
+# ---------------------------------------------------------------- method 3: riteshyt extract API (BINA session, full carousel)
+def _pick_from_formats(formats) -> Tuple[str, Optional[str]]:
+    best, best_kind, best_score = None, "", None
+    for f in formats or []:
+        if not isinstance(f, dict) or not f.get("url"):
+            continue
+        typ = str(f.get("type") or "").lower()
+        is_vid = "video" in typ or urlparse(f["url"]).path.lower().endswith(VIDEO_EXT)
+        m = re.search(r"(\d{3,4})\s*p", str(f.get("quality") or f.get("format_id") or ""), re.I)
+        h = int(m.group(1)) if m else int(f.get("height") or 0)
+        score = (is_vid, f.get("has_audio") is not False, h, float(f.get("bitrate") or 0))
+        if best_score is None or score > best_score:
+            best = f["url"]
+            best_kind = "video" if is_vid else "photo"
+            best_score = score
+    return best_kind, best
+
+
+def _api_entries(data: dict, default_hint: str) -> List[Tuple[str, str]]:
+    root = data.get("data") if isinstance(data.get("data"), dict) else data
+    nodes = None
+    if isinstance(data.get("data"), list) and data["data"] and all(isinstance(x, dict) for x in data["data"]):
+        nodes = data["data"]
+    else:
+        for key in ("items", "medias", "media", "carousel", "slides", "results", "children", "images"):
+            v = root.get(key)
+            if isinstance(v, list) and v:
+                if all(isinstance(x, dict) for x in v):
+                    nodes = v
+                    break
+                if all(isinstance(x, str) for x in v):
+                    return [(default_hint, u) for u in dict.fromkeys(v) if u]
+
+    entries: List[Tuple[str, str]] = []
+    seen = set()
+    for n in nodes or [root]:
+        fk, fu = _pick_from_formats(n.get("formats"))
+        u = fu or n.get("video_url") or n.get("download_url") or n.get("image_url") or n.get("url")
+        if not isinstance(u, str) or not u or u in seen:
+            continue
+        seen.add(u)
+        ntyp = str(n.get("media_type") or n.get("type") or "").lower()
+        if fk:
+            hint = fk
+        elif "video" in ntyp or n.get("video_url") == u:
+            hint = "video"
+        elif "image" in ntyp or "photo" in ntyp or n.get("image_url") == u:
+            hint = "photo"
+        else:
+            hint = default_hint
+        entries.append((hint, u))
+    return entries
+
+
+def _abs_api_url(u: str) -> str:
+    if u.startswith("/"):
+        u = urljoin(API_URL + "/", u.lstrip("/"))
+    p = urlparse(u)
+    if p.netloc == urlparse(API_URL).netloc and API_KEY:
+        q = parse_qs(p.query, keep_blank_values=True)
+        if not q.get("api_key"):
+            q["api_key"] = [API_KEY]
+            u = urlunparse(p._replace(query=urlencode(q, doseq=True)))
+    return u
+
+
+async def _from_extract(url: str, folder: str, canonical: str) -> Optional[IGResult]:
+    try:
+        async with httpx.AsyncClient(timeout=60, follow_redirects=True) as c:
+            r = await c.get(f"{API_URL}/api/platform/extract",
+                            params={"url": url, "api_key": API_KEY} if API_KEY else {"url": url})
+        if r.status_code != 200:
+            log.warning("extract HTTP %s %s", r.status_code, r.text[:200])
+            return None
+        data = r.json()
+    except Exception as e:
+        log.warning("extract failed: %r", e)
+        return None
+    if not isinstance(data, dict) or data.get("success") is False:
+        log.warning("extract returned unsuccessful: %s", str(data)[:200])
+        return None
+    default_hint = "video" if str(data.get("media_type") or "").lower() == "video" else "photo"
+    entries = _api_entries(data, default_hint)
+    if not entries:
+        log.warning("extract: no media urls found | keys=%s", list(data.keys()))
+        return None
+    res = IGResult(title=str(data.get("title") or ""), url=canonical, total=len(entries))
+    for i, (hint, u) in enumerate(entries[:MAX_ITEMS]):
+        got = await _download_file(_abs_api_url(u), folder, i, hint)
+        if got:
+            res.items.append(got)
+    return res if res.items else None
+
+
+# ---------------------------------------------------------------- method 4: OpenGraph tags (BINA session, single item)
 async def _from_og(url: str, folder: str, canonical: str) -> Optional[IGResult]:
     """Instagram crawlers (Facebook preview) ko og:image / og:video dikhata hai. Carousel me sirf pehli."""
     try:
@@ -468,73 +621,7 @@ async def _from_og(url: str, folder: str, canonical: str) -> Optional[IGResult]:
     return IGResult(items=[got], title=title.split("\n")[0], url=canonical, total=1)
 
 
-# ---------------------------------------------------------------- method 3: riteshyt extract API (BINA session)
-def _pick_from_formats(formats) -> Optional[str]:
-    best, best_score = None, None
-    for f in formats or []:
-        if not isinstance(f, dict) or not f.get("url"):
-            continue
-        typ = str(f.get("type") or "").lower()
-        m = re.search(r"(\d{3,4})\s*p", str(f.get("quality") or f.get("format_id") or ""), re.I)
-        h = int(m.group(1)) if m else int(f.get("height") or 0)
-        score = (typ == "video", f.get("has_audio") is not False, h, float(f.get("bitrate") or 0))
-        if best_score is None or score > best_score:
-            best, best_score = f["url"], score
-    return best
-
-
-def _api_urls(data: dict) -> List[str]:
-    nodes = None
-    for key in ("items", "medias", "media", "carousel", "slides", "results", "children"):
-        v = data.get(key)
-        if isinstance(v, list) and v and all(isinstance(x, dict) for x in v):
-            nodes = v
-            break
-    urls = []
-    for n in nodes or [data]:
-        u = _pick_from_formats(n.get("formats")) or n.get("download_url") or n.get("url")
-        if isinstance(u, str) and u and u not in urls:
-            urls.append(u)
-    return urls
-
-
-def _abs_api_url(u: str) -> str:
-    if u.startswith("/"):
-        u = urljoin(API_URL + "/", u.lstrip("/"))
-    p = urlparse(u)
-    if p.netloc == urlparse(API_URL).netloc and API_KEY:
-        q = parse_qs(p.query, keep_blank_values=True)
-        if not q.get("api_key"):
-            q["api_key"] = [API_KEY]
-            u = urlunparse(p._replace(query=urlencode(q, doseq=True)))
-    return u
-
-
-async def _from_extract(url: str, folder: str, canonical: str) -> Optional[IGResult]:
-    try:
-        async with httpx.AsyncClient(timeout=60, follow_redirects=True) as c:
-            r = await c.get(f"{API_URL}/api/platform/extract",
-                            params={"url": url, "api_key": API_KEY} if API_KEY else {"url": url})
-        if r.status_code != 200:
-            log.warning("extract HTTP %s %s", r.status_code, r.text[:200])
-            return None
-        data = r.json()
-    except Exception as e:
-        log.warning("extract failed: %r", e)
-        return None
-    if not isinstance(data, dict) or data.get("success") is False:
-        return None
-    hint = "video" if str(data.get("media_type") or "").lower() == "video" else "photo"
-    urls = _api_urls(data)
-    res = IGResult(title=str(data.get("title") or ""), url=canonical, total=len(urls))
-    for i, u in enumerate(urls[:MAX_ITEMS]):
-        got = await _download_file(_abs_api_url(u), folder, i, hint)
-        if got:
-            res.items.append(got)
-    return res if res.items else None
-
-
-# ---------------------------------------------------------------- method 4: Instagram API + session (private / stories fallback)
+# ---------------------------------------------------------------- method 5: Instagram API + session (private / stories fallback)
 async def _api_media(media_id) -> dict:
     """Pehle web endpoint (web session ke saath match karta hai), phir app endpoint."""
     web_headers = {
@@ -583,18 +670,6 @@ async def _api_media(media_id) -> dict:
         else:
             err = err or IGError(f"Instagram API error (HTTP {r.status_code}).")
     raise err or IGError("Instagram API se jawab nahi aaya.")
-
-
-def _node_url(node: dict):
-    vv = node.get("video_versions") or []
-    if vv:
-        best = max(vv, key=lambda v: (v.get("width") or 0) * (v.get("height") or 0))
-        return "video", best.get("url")
-    cands = (node.get("image_versions2") or {}).get("candidates") or []
-    if cands:
-        best = max(cands, key=lambda v: (v.get("width") or 0) * (v.get("height") or 0))
-        return "photo", best.get("url")
-    return None, None
 
 
 async def _from_api(media_id, folder: str, canonical: str) -> IGResult:
@@ -653,41 +728,44 @@ async def fetch_instagram(url: str, folder: str, all_slides: bool = False) -> IG
         raise IGError("Story download nahi hui. Story ke liye bot owner ko Instagram session set karna padta hai.")
 
     # ---- Public Posts / Reels / Photos (BINA session)
-    # 1) yt-dlp bina cookies ke
+    # 1) yt-dlp bina cookies ke (reels / videos)
     if kind in ("post", "other"):
         res = await _from_ytdlp(url, folder, canonical, use_cookies=False)
         if res:
-            log.info("ig: downloaded via yt-dlp (no session)")
+            log.info("ig: downloaded via yt-dlp (no session, %d items)", len(res.items))
             return res
         _clear(folder)
 
-    # 2) Public embed + OG bina cookies ke (photos / carousels ke liye)
+    # 2) Public embed bina cookies ke (saari carousel photos/videos)
     if kind == "post":
         res = await _from_embed(key, folder, canonical)
         if res:
-            log.info("ig: downloaded via embed (no session)")
-            return res
-        _clear(folder)
-        res = await _from_og(canonical, folder, canonical)
-        if res:
-            log.info("ig: downloaded via og (no session)")
+            log.info("ig: downloaded via embed (no session, %d items)", len(res.items))
             return res
         _clear(folder)
 
-    # 3) riteshyt extract API fallback (bina session)
+    # 3) riteshyt extract API fallback (bina session, saari carousel slides)
     res = await _from_extract(url, folder, canonical)
     if res:
-        log.info("ig: downloaded via extract API (no session)")
+        log.info("ig: downloaded via extract API (no session, %d items)", len(res.items))
         return res
     _clear(folder)
 
-    # 4) Last fallback: Instagram API + session (sirf tab jab upar ke saare fail ho jayein, e.g. private post)
+    # 4) OpenGraph fallback (sirf 1st photo/video milti hai, isliye extract API ke baad)
+    if kind == "post":
+        res = await _from_og(canonical, folder, canonical)
+        if res:
+            log.info("ig: downloaded via og (no session, single item)")
+            return res
+        _clear(folder)
+
+    # 5) Last fallback: Instagram API + session (private / restricted posts ke liye)
     if HAS_SESSION and kind == "post":
         try:
             media_id = _shortcode_to_id(key)
             res = await _from_api(media_id, folder, canonical)
             if res.items:
-                log.info("ig: downloaded via session API (fallback)")
+                log.info("ig: downloaded via session API (fallback, %d items)", len(res.items))
                 return res
         except IGSessionError as e:
             log.warning("ig api fallback: session error: %s", e)
