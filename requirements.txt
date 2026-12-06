@@ -5,3 +5,5 @@ yt-dlp[default]
 deno
 pymongo>=4.13
 telethon
+aiohttp
+
