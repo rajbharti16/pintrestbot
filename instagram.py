@@ -143,6 +143,7 @@ def _load_cookies() -> dict:
 
 COOKIES = _load_cookies()
 HAS_SESSION = bool(COOKIES.get("sessionid"))
+log.warning("Instagram session: %s", "SET" if HAS_SESSION else "NOT SET (photos/private posts ke liye IG_SESSIONID chahiye)")
 
 
 def _write_cookiefile(folder: str) -> Optional[str]:
@@ -432,28 +433,45 @@ def _embed_parse(page: str):
         except Exception as e:
             log.info("embed contextJSON parse failed: %r", e)
     out = []
-    for u in re.findall(r'class="EmbeddedMediaImage"[^>]*?src="([^"]+)"', page):
-        out.append(("photo", _html.unescape(u)))
+
+    def _unesc(v: str) -> str:
+        try:
+            return json.loads('"' + v + '"')
+        except Exception:
+            return v.replace("\\/", "/").replace("\\u0026", "&")
+
     vm = re.search(r'"video_url"\s*:\s*"([^"]+)"', page)
     if vm:
-        out.insert(0, ("video", json.loads('"' + vm.group(1) + '"')))
+        out.append(("video", _unesc(vm.group(1))))
+    for u in re.findall(r'class="[^"]*EmbeddedMediaImage[^"]*"[^>]*?src="([^"]+)"', page):
+        out.append(("photo", _html.unescape(u)))
+    if not out:
+        for u in re.findall(r'"display_url"\s*:\s*"([^"]+)"', page):
+            u = _unesc(u)
+            if ("photo", u) not in out:
+                out.append(("photo", u))
     return "", out
 
 
 async def _from_embed(code: str, folder: str, canonical: str) -> Optional[IGResult]:
-    try:
-        async with httpx.AsyncClient(timeout=30, follow_redirects=True,
-                                     headers={"User-Agent": UA_WEB, "Accept-Language": "en-US"}) as c:
-            r = await c.get(f"https://www.instagram.com/p/{code}/embed/captioned/")
-        if r.status_code != 200:
-            log.warning("embed HTTP %s", r.status_code)
-            return None
-        title, media = _embed_parse(r.text)
-    except Exception as e:
-        log.warning("embed failed: %r", e)
-        return None
+    title, media = "", []
+    for suffix in ("embed/captioned/", "embed/"):
+        try:
+            async with httpx.AsyncClient(timeout=30, follow_redirects=True,
+                                         headers={"User-Agent": UA_WEB, "Accept-Language": "en-US"}) as c:
+                r = await c.get(f"https://www.instagram.com/p/{code}/{suffix}")
+            if r.status_code != 200:
+                log.warning("embed %s HTTP %s", suffix, r.status_code)
+                continue
+            title, media = _embed_parse(r.text)
+            if media:
+                break
+            snippet = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", r.text))[:200]
+            log.warning("embed %s: media nahi mila | final_url=%s | len=%d | text=%r",
+                        suffix, str(r.url)[:80], len(r.text), snippet)
+        except Exception as e:
+            log.warning("embed %s failed: %r", suffix, e)
     if not media:
-        log.warning("embed: koi media nahi mila (page badal gaya ya post public nahi)")
         return None
     res = IGResult(title=title, url=canonical, total=len(media))
     for i, (kind, u) in enumerate(media[:MAX_ITEMS]):
@@ -461,6 +479,41 @@ async def _from_embed(code: str, folder: str, canonical: str) -> Optional[IGResu
         if got:
             res.items.append(got)
     return res if res.items else None
+
+
+# ---------------------------------------------------------------- method 2c: OpenGraph tags (crawler UA)
+async def _from_og(url: str, folder: str, canonical: str) -> Optional[IGResult]:
+    """Instagram crawlers (Facebook preview) ko og:image / og:video dikhata hai. Carousel me sirf pehli."""
+    try:
+        async with httpx.AsyncClient(
+            timeout=30, follow_redirects=True,
+            headers={"User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+                     "Accept-Language": "en-US"},
+        ) as c:
+            r = await c.get(url)
+        if r.status_code != 200:
+            log.warning("og HTTP %s", r.status_code)
+            return None
+        page = r.text
+    except Exception as e:
+        log.warning("og failed: %r", e)
+        return None
+
+    def meta(prop):
+        m = re.search(r'<meta[^>]+property="%s"[^>]+content="([^"]+)"' % prop, page) or \
+            re.search(r'<meta[^>]+content="([^"]+)"[^>]+property="%s"' % prop, page)
+        return _html.unescape(m.group(1)) if m else ""
+
+    video, image = meta("og:video"), meta("og:image")
+    title = meta("og:title") or meta("og:description")
+    media = [("video", video)] if video else ([("photo", image)] if image else [])
+    if not media:
+        log.warning("og: tags nahi mile | len=%d", len(page))
+        return None
+    got = await _download_file(media[0][1], folder, 0, media[0][0])
+    if not got:
+        return None
+    return IGResult(items=[got], title=title.split("\n")[0], url=canonical, total=1)
 
 
 # ---------------------------------------------------------------- method 3: riteshyt extract API
@@ -567,6 +620,10 @@ async def fetch_instagram(url: str, folder: str, all_slides: bool = False) -> IG
     # 2b) public embed page (photos / carousel, bina login)
     if kind == "post":
         res = await _from_embed(key, folder, canonical)
+        if res:
+            return res
+        _clear(folder)
+        res = await _from_og(canonical, folder, canonical)
         if res:
             return res
         _clear(folder)
