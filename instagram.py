@@ -297,23 +297,53 @@ async def _download_file(url: str, folder: str, idx: int, hint: str = "") -> Opt
 
 # ---------------------------------------------------------------- method 1: Instagram API + session
 async def _api_media(media_id) -> dict:
-    async with httpx.AsyncClient(timeout=30, follow_redirects=True,
-                                 cookies=COOKIES, headers=IG_HEADERS) as c:
-        r = await c.get(f"https://i.instagram.com/api/v1/media/{media_id}/info/")
-    low = r.text.lower()
-    if r.status_code == 200:
-        items = (r.json() or {}).get("items") or []
-        if items:
-            return items[0]
-        raise IGError("Post nahi mili.")
-    if "challenge" in low or "checkpoint" in low:
-        await _fire_dead_hook("challenge")
-        raise IGSessionError("Instagram account pe verification maanga hai.")
-    if r.status_code in (401, 403) or "login_required" in low:
-        raise IGSessionError("Instagram session expire ho gaya hai.")
-    if r.status_code in (400, 404):
-        raise IGError("Post nahi mili, delete ho gayi, ya ye account us private profile ko follow nahi karta.")
-    raise IGError(f"Instagram API error (HTTP {r.status_code}).")
+    """Pehle web endpoint (web session ke saath match karta hai), phir app endpoint."""
+    web_headers = {
+        "User-Agent": UA_WEB,
+        "X-IG-App-ID": "936619743392459",
+        "X-ASBD-ID": "129477",
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": "https://www.instagram.com/",
+        "Accept-Language": "en-US",
+    }
+    if COOKIES.get("csrftoken"):
+        web_headers["X-CSRFToken"] = COOKIES["csrftoken"]
+    attempts = [
+        ("web", f"https://www.instagram.com/api/v1/media/{media_id}/info/", web_headers),
+        ("app", f"https://i.instagram.com/api/v1/media/{media_id}/info/", IG_HEADERS),
+    ]
+    err: Optional[IGError] = None
+    for tag, url, headers in attempts:
+        try:
+            async with httpx.AsyncClient(timeout=30, follow_redirects=True,
+                                         cookies=COOKIES, headers=headers) as c:
+                r = await c.get(url)
+        except Exception as e:
+            log.warning("ig api %s network error: %r", tag, e)
+            continue
+        low = r.text.lower()
+        if r.status_code == 200:
+            try:
+                items = (r.json() or {}).get("items") or []
+            except Exception:
+                items = []
+            if items:
+                log.info("ig api %s OK", tag)
+                return items[0]
+            log.warning("ig api %s: 200 par items khali | %s", tag, r.text[:200])
+            err = IGError("Post nahi mili.")
+            continue
+        log.warning("ig api %s HTTP %s | %s", tag, r.status_code, r.text[:200])
+        if "challenge" in low or "checkpoint" in low:
+            await _fire_dead_hook("challenge")
+            err = IGSessionError("Instagram account pe verification maanga hai.")
+        elif r.status_code in (401, 403) or "login_required" in low:
+            err = IGSessionError("Instagram session expire ho gaya hai.")
+        elif r.status_code in (400, 404):
+            err = err or IGError("Post nahi mili, delete ho gayi, ya ye account us private profile ko follow nahi karta.")
+        else:
+            err = err or IGError(f"Instagram API error (HTTP {r.status_code}).")
+    raise err or IGError("Instagram API se jawab nahi aaya.")
 
 
 def _node_url(node: dict):
@@ -333,6 +363,7 @@ async def _from_api(media_id, folder: str, canonical: str) -> IGResult:
     nodes = item.get("carousel_media") or [item]
     caption = ((item.get("caption") or {}).get("text") or "").strip().split("\n")[0]
     res = IGResult(title=caption, url=canonical, total=len(nodes))
+    log.info("ig api: media_type=%s, nodes=%d", item.get("media_type"), len(nodes))
     for i, node in enumerate(nodes[:MAX_ITEMS]):
         kind, url = _node_url(node)
         if not url:
@@ -601,11 +632,13 @@ async def fetch_instagram(url: str, folder: str, all_slides: bool = False) -> IG
             if res.items:
                 return res
         except IGSessionError as e:
+            log.warning("ig api step: session error: %s", e)
             session_err = e
         except IGError as e:
+            log.warning("ig api step: %s", e)
             last_err = e
         except ValueError:
-            pass  # shortcode decode nahi hua
+            log.warning("shortcode decode nahi hua: %s", key)
         except Exception:
             log.exception("instagram api failed")
         _clear(folder)
