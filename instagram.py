@@ -1,5 +1,5 @@
 """
-insta.py - Instagram reels / videos / photos / carousels downloader
+instagram.py - Instagram reels / videos / photos / carousels downloader
 
 Flow:
   1. yt-dlp (public reels/videos, no login)
@@ -40,6 +40,17 @@ IG_REGEX = re.compile(
     r"https?://(?:www\.)?instagram\.com/(?:p|reel|reels|tv|stories)/[^\s]+",
     re.IGNORECASE,
 )
+
+IG_RE = IG_REGEX  # bot.py compatibility
+
+
+class IGError(Exception):
+    """Download fail hone par (user ko dikhane layak message)."""
+
+
+class IGSessionError(IGError):
+    """Login/session chahiye (private post, kuch stories)."""
+
 
 VIDEO_EXT = (".mp4", ".mov", ".webm", ".mkv")
 PHOTO_EXT = (".jpg", ".jpeg", ".png", ".webp")
@@ -224,6 +235,36 @@ async def download_instagram(url: str) -> List[Dict]:
     files = await _download_api(url, out_dir)
     if not files:
         shutil.rmtree(out_dir, ignore_errors=True)
+    return files
+
+
+# --------------------------------------------------------------------------
+# bot.py compatibility: from instagram import IG_RE, IGError, IGSessionError, fetch_instagram
+# --------------------------------------------------------------------------
+async def fetch_instagram(url: str, folder: Optional[str] = None) -> List[Dict]:
+    """
+    Returns: [{"path", "type": "video"|"photo", "kind": same, "caption": ""}, ...]
+    Fail hone par IGError raise karta hai (private/login wale case me IGSessionError).
+    """
+    files = await download_instagram(url)
+    if not files:
+        if "/stories/" in url:
+            raise IGSessionError("Story download nahi hui (login chahiye ya expire ho gayi).")
+        raise IGError("Download nahi ho paya. Post private ho sakta hai ya link galat hai.")
+
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+        moved = []
+        for f in files:
+            dst = os.path.join(folder, os.path.basename(f["path"]))
+            shutil.move(f["path"], dst)
+            f["path"] = dst
+            moved.append(f)
+        files = moved
+
+    for f in files:
+        f["kind"] = f["type"]
+        f.setdefault("caption", "")
     return files
 
 
