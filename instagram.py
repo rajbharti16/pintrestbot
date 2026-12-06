@@ -1,286 +1,533 @@
+"""instagram.py - Instagram reels / photos / carousels / stories downloader.
+
+bot.py ke saath exact match:
+    from instagram import IG_RE, IGError, IGSessionError, fetch_instagram
+    ig.set_dead_hook(fn)          # session dead hone pe owner ko DM
+    await ig.watchdog_once()      # har ghante session check
+    res = await fetch_instagram(link, folder, all_slides=False)
+    res.items[i].kind / .path ,  res.title ,  res.url ,  res.total
+
+Download order:
+  1) Instagram API + session  (sirf agar IG_SESSIONID / IG_COOKIES set ho)
+       -> photos, carousel (saari slides), stories, PRIVATE posts (jo account follow karta ho)
+  2) yt-dlp                   (public reels / videos, bina login)
+  3) api.riteshyt.in /api/platform/extract   (last fallback)
+
+Config Vars (Heroku -> Settings -> Config Vars):
+  IG_SESSIONID   = browser cookie 'sessionid' ki value   (sabse simple)
+  IG_COOKIES     = (optional) poori cookie file: Netscape text / JSON / "a=b; c=d"
+  API_URL, API_KEY  (optional, fallback ke liye)
+
+requirements.txt: httpx, yt-dlp
 """
-instagram.py - Instagram reels / videos / photos / carousels downloader
-
-Flow:
-  1. yt-dlp (public reels/videos, no login)
-  2. API fallback (photos, carousels, stories, jab yt-dlp fail ho)
-
-ENV (fallback ke liye):
-  API_URL   = https://api.riteshyt.in
-  API_KEY   = your_key
-
-Requirements:
-  pip install yt-dlp aiohttp
-
-Usage:
-  from insta import download_instagram, is_instagram_url
-  files = await download_instagram(url)
-  # files = [{"path": "...", "type": "video" | "photo"}, ...]
-"""
-
+import asyncio
+import json
+import logging
 import os
 import re
-import uuid
-import shutil
-import asyncio
-import logging
-from typing import List, Dict, Optional
+import time
+from dataclasses import dataclass, field
+from typing import List, Optional
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
 
-import aiohttp
+import httpx
 import yt_dlp
 
-log = logging.getLogger("insta")
+try:
+    from config import MAX_FILE_MB
+except Exception:  # standalone test
+    MAX_FILE_MB = 50
 
+log = logging.getLogger("pinbot")
+
+# ---------------------------------------------------------------- config
 API_URL = os.getenv("API_URL", "https://api.riteshyt.in").rstrip("/")
-API_KEY = os.getenv("API_KEY", "riteshfreee0aac51ec0bc9720157ffc57")
-DOWNLOAD_DIR = os.getenv("DOWNLOAD_DIR", "downloads")
-MAX_FILE_MB = 50  # Telegram Bot API upload limit
+API_KEY = os.getenv("API_KEY", "riteshfreee0aac51ec0bc9720157ffc57").strip()
+MAX_ITEMS = 10  # carousel me max itni files bhejo
 
-IG_REGEX = re.compile(
-    r"https?://(?:www\.)?instagram\.com/(?:p|reel|reels|tv|stories)/[^\s]+",
-    re.IGNORECASE,
+IG_RE = re.compile(
+    r"https?://(?:www\.)?instagram\.com/"
+    r"(?:(?:[\w.]+/)?(?:p|reel|reels|tv)/[\w-]+"
+    r"|stories/[\w.]+/\d+"
+    r"|share/(?:p|reel|r)/[\w-]+)"
+    r"[^\s]*",
+    re.I,
 )
-
-IG_RE = IG_REGEX  # bot.py compatibility
-
-
-class IGError(Exception):
-    """Download fail hone par (user ko dikhane layak message)."""
-
-
-class IGSessionError(IGError):
-    """Login/session chahiye (private post, kuch stories)."""
-
 
 VIDEO_EXT = (".mp4", ".mov", ".webm", ".mkv")
 PHOTO_EXT = (".jpg", ".jpeg", ".png", ".webp")
 
-
-# --------------------------------------------------------------------------
-# Helpers
-# --------------------------------------------------------------------------
-def is_instagram_url(text: str) -> bool:
-    return bool(IG_REGEX.search(text or ""))
-
-
-def extract_instagram_url(text: str) -> Optional[str]:
-    m = IG_REGEX.search(text or "")
-    return m.group(0) if m else None
+UA_APP = (
+    "Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; samsung; "
+    "SM-G991B; o1s; exynos2100; en_US; 458229237)"
+)
+UA_WEB = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
+IG_HEADERS = {"User-Agent": UA_APP, "X-IG-App-ID": "567067343352427", "Accept-Language": "en-US"}
 
 
-def _clean_url(url: str) -> str:
-    # tracking params hata do (?igsh=...)
-    return url.split("?")[0].rstrip("/") + "/"
+class IGError(Exception):
+    """User ko dikhane layak error message."""
 
 
-def _file_type(path: str) -> str:
-    return "video" if path.lower().endswith(VIDEO_EXT) else "photo"
+class IGSessionError(IGError):
+    """Instagram session expire / logout / challenge."""
 
 
-def _new_job_dir() -> str:
-    path = os.path.join(DOWNLOAD_DIR, uuid.uuid4().hex[:10])
-    os.makedirs(path, exist_ok=True)
+@dataclass
+class IGItem:
+    kind: str  # "video" | "photo"
+    path: str
+
+
+@dataclass
+class IGResult:
+    items: List[IGItem] = field(default_factory=list)
+    title: str = ""
+    url: str = ""
+    total: int = 0
+
+
+# ---------------------------------------------------------------- session / cookies
+def _parse_cookies(raw: str) -> dict:
+    raw = (raw or "").strip()
+    out: dict = {}
+    if not raw:
+        return out
+    if raw[0] in "[{":  # JSON (browser extension export)
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                data = data.get("cookies") or [data]
+            for c in data:
+                if isinstance(c, dict) and c.get("name"):
+                    out[c["name"]] = str(c.get("value", ""))
+            if out:
+                return out
+        except Exception:
+            pass
+    if "\t" in raw:  # Netscape cookies.txt
+        for line in raw.splitlines():
+            line = line.strip()
+            if line.startswith("#HttpOnly_"):
+                line = line[len("#HttpOnly_"):]
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 7:
+                out[parts[5]] = parts[6]
+        if out:
+            return out
+    for chunk in raw.replace("\n", ";").split(";"):  # "a=b; c=d"
+        if "=" in chunk:
+            k, v = chunk.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _load_cookies() -> dict:
+    c = _parse_cookies(os.getenv("IG_COOKIES", ""))
+    for env, name in (("IG_SESSIONID", "sessionid"), ("IG_CSRFTOKEN", "csrftoken"),
+                      ("IG_DS_USER_ID", "ds_user_id")):
+        v = (os.getenv(env) or "").strip()
+        if v:
+            c[name] = v
+    sid = c.get("sessionid", "")
+    if ":" in sid:  # decoded paste -> encode
+        c["sessionid"] = sid.replace(":", "%3A")
+    return c
+
+
+COOKIES = _load_cookies()
+HAS_SESSION = bool(COOKIES.get("sessionid"))
+
+
+def _write_cookiefile(folder: str) -> Optional[str]:
+    if not HAS_SESSION:
+        return None
+    path = os.path.join(folder, ".cookies.txt")
+    exp = int(time.time()) + 365 * 24 * 3600
+    lines = ["# Netscape HTTP Cookie File"]
+    for k, v in COOKIES.items():
+        lines.append(f".instagram.com\tTRUE\t/\tTRUE\t{exp}\t{k}\t{v}")
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
     return path
 
 
-def cleanup(files: List[Dict]) -> None:
-    """Upload ke baad call karo - job folder delete kar deta hai."""
-    dirs = {os.path.dirname(f["path"]) for f in files}
-    for d in dirs:
-        shutil.rmtree(d, ignore_errors=True)
+# ---------------------------------------------------------------- dead hook + watchdog
+_dead_hook = None
 
 
-# --------------------------------------------------------------------------
-# Method 1: yt-dlp
-# --------------------------------------------------------------------------
-def _ytdlp_sync(url: str, out_dir: str) -> List[Dict]:
-    opts = {
-        "outtmpl": os.path.join(out_dir, "%(id)s_%(autonumber)s.%(ext)s"),
-        "format": "best[ext=mp4]/best",
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": False,  # carousel = playlist
-        "socket_timeout": 30,
-        "retries": 3,
-        "max_filesize": MAX_FILE_MB * 1024 * 1024,
-    }
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        ydl.download([url])
-
-    files = []
-    for name in sorted(os.listdir(out_dir)):
-        full = os.path.join(out_dir, name)
-        if name.lower().endswith(VIDEO_EXT + PHOTO_EXT):
-            files.append({"path": full, "type": _file_type(full)})
-    return files
+def set_dead_hook(fn) -> None:
+    global _dead_hook
+    _dead_hook = fn
 
 
-async def _download_ytdlp(url: str, out_dir: str) -> List[Dict]:
-    loop = asyncio.get_running_loop()
+async def _fire_dead_hook(reason: Optional[str]) -> None:
+    if not _dead_hook:
+        return
     try:
-        return await loop.run_in_executor(None, _ytdlp_sync, url, out_dir)
+        res = _dead_hook(reason)
+        if asyncio.iscoroutine(res):
+            await res
     except Exception as e:
-        log.warning("yt-dlp failed: %s", e)
-        return []
+        log.warning("dead hook failed: %r", e)
 
 
-# --------------------------------------------------------------------------
-# Method 2: API fallback
-# --------------------------------------------------------------------------
-def _collect_media_urls(data, found: Optional[List[str]] = None) -> List[str]:
-    """API response ko recursively scan karke media URLs nikalta hai,
-    taaki response ka exact format kuch bhi ho, kaam kare."""
-    if found is None:
-        found = []
-    if isinstance(data, dict):
-        for v in data.values():
-            _collect_media_urls(v, found)
-    elif isinstance(data, list):
-        for v in data:
-            _collect_media_urls(v, found)
-    elif isinstance(data, str) and data.startswith("http"):
-        base = data.split("?")[0].lower()
-        looks_media = base.endswith(VIDEO_EXT + PHOTO_EXT) or any(
-            h in data for h in ("cdninstagram", "fbcdn", "scontent")
-        )
-        if looks_media and data not in found:
-            found.append(data)
-    return found
-
-
-async def _fetch_file(session: aiohttp.ClientSession, url: str, out_dir: str, idx: int) -> Optional[Dict]:
+async def watchdog_once() -> None:
+    """Session zinda hai ya nahi. Mara hua mile to owner ko DM (bot.py hook se)."""
+    if not HAS_SESSION:
+        return
     try:
-        async with session.get(url, timeout=aiohttp.ClientTimeout(total=120)) as r:
-            if r.status != 200:
-                return None
-            ctype = r.headers.get("Content-Type", "").lower()
-            base = url.split("?")[0].lower()
-
-            if "video" in ctype or base.endswith(VIDEO_EXT):
-                ext = ".mp4"
-            elif "png" in ctype or base.endswith(".png"):
-                ext = ".png"
-            elif "webp" in ctype or base.endswith(".webp"):
-                ext = ".webp"
-            else:
-                ext = ".jpg"
-
-            path = os.path.join(out_dir, f"media_{idx}{ext}")
-            size = 0
-            with open(path, "wb") as f:
-                async for chunk in r.content.iter_chunked(256 * 1024):
-                    size += len(chunk)
-                    if size > MAX_FILE_MB * 1024 * 1024:
-                        f.close()
-                        os.remove(path)
-                        return None
-                    f.write(chunk)
-            return {"path": path, "type": _file_type(path)}
+        async with httpx.AsyncClient(timeout=30, cookies=COOKIES, headers=IG_HEADERS) as c:
+            r = await c.get("https://i.instagram.com/api/v1/accounts/current_user/?edit=true")
     except Exception as e:
-        log.warning("file fetch failed: %s", e)
+        log.info("ig watchdog network error: %r", e)
+        return
+    low = r.text.lower()
+    if "challenge" in low or "checkpoint" in low:
+        await _fire_dead_hook("challenge")
+    elif r.status_code in (401, 403) or "login_required" in low:
+        await _fire_dead_hook(None)
+    else:
+        log.info("ig watchdog: session OK (HTTP %s)", r.status_code)
+
+
+# ---------------------------------------------------------------- url helpers
+async def _normalize(url: str) -> str:
+    url = url.strip()
+    if "/share/" in url:  # share link -> asli link
+        try:
+            async with httpx.AsyncClient(timeout=20, follow_redirects=True,
+                                         headers={"User-Agent": UA_WEB}) as c:
+                r = await c.get(url)
+            url = str(r.url)
+        except Exception as e:
+            log.warning("share link resolve failed: %r", e)
+    p = urlparse(url)
+    return urlunparse((p.scheme or "https", p.netloc, p.path, "", "", ""))
+
+
+def _parse(url: str):
+    """-> ("post", shortcode, "p|reel|tv") | ("story", media_id, "") | ("other", "", "")"""
+    parts = [x for x in urlparse(url).path.split("/") if x]
+    if "stories" in parts:
+        i = parts.index("stories")
+        if len(parts) > i + 2 and parts[i + 1] != "highlights" and parts[i + 2].isdigit():
+            return "story", parts[i + 2], ""
+        return "other", "", ""
+    for tag in ("p", "reel", "reels", "tv"):
+        if tag in parts:
+            i = parts.index(tag)
+            if len(parts) > i + 1:
+                return "post", parts[i + 1], "reel" if tag in ("reel", "reels") else tag
+    return "other", "", ""
+
+
+_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+
+def _shortcode_to_id(code: str) -> int:
+    if len(code) > 28:  # private post ke lambe shortcodes
+        code = code[:-28]
+    n = 0
+    for ch in code:
+        n = n * 64 + _ALPHABET.index(ch)
+    return n
+
+
+def _clear(folder: str) -> None:
+    for name in os.listdir(folder):
+        p = os.path.join(folder, name)
+        if os.path.isfile(p):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------- file download
+async def _download_file(url: str, folder: str, idx: int, hint: str = "") -> Optional[IGItem]:
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=20.0),
+                                     follow_redirects=True,
+                                     headers={"User-Agent": UA_WEB}) as c:
+            async with c.stream("GET", url) as r:
+                if r.status_code != 200:
+                    log.warning("file fetch HTTP %s", r.status_code)
+                    return None
+                ctype = r.headers.get("content-type", "").lower()
+                base = urlparse(url).path.lower()
+                if "video" in ctype or base.endswith(VIDEO_EXT):
+                    kind, ext = "video", ".mp4"
+                elif "image" in ctype or base.endswith(PHOTO_EXT):
+                    kind = "photo"
+                    ext = ".png" if "png" in ctype or base.endswith(".png") else (
+                        ".webp" if "webp" in ctype or base.endswith(".webp") else ".jpg")
+                elif hint in ("video", "photo"):
+                    kind, ext = hint, (".mp4" if hint == "video" else ".jpg")
+                else:
+                    return None
+                path = os.path.join(folder, f"ig_{idx:02d}{ext}")
+                limit = MAX_FILE_MB * 1024 * 1024
+                size = 0
+                with open(path, "wb") as f:
+                    async for chunk in r.aiter_bytes(262144):
+                        size += len(chunk)
+                        if kind == "video" and size > limit:
+                            f.close()
+                            os.remove(path)
+                            raise IGError(f"Video {MAX_FILE_MB}MB se badi hai, Telegram bot bhej nahi sakta.")
+                        f.write(chunk)
+                if size < 1000:
+                    os.remove(path)
+                    return None
+                return IGItem(kind, path)
+    except IGError:
+        raise
+    except Exception as e:
+        log.warning("file fetch failed: %r", e)
         return None
 
 
-async def _download_api(url: str, out_dir: str) -> List[Dict]:
-    if not API_KEY:
-        log.warning("API_KEY set nahi hai, API fallback skip")
-        return []
+# ---------------------------------------------------------------- method 1: Instagram API + session
+async def _api_media(media_id) -> dict:
+    async with httpx.AsyncClient(timeout=30, follow_redirects=True,
+                                 cookies=COOKIES, headers=IG_HEADERS) as c:
+        r = await c.get(f"https://i.instagram.com/api/v1/media/{media_id}/info/")
+    low = r.text.lower()
+    if r.status_code == 200:
+        items = (r.json() or {}).get("items") or []
+        if items:
+            return items[0]
+        raise IGError("Post nahi mili.")
+    if "challenge" in low or "checkpoint" in low:
+        await _fire_dead_hook("challenge")
+        raise IGSessionError("Instagram account pe verification maanga hai.")
+    if r.status_code in (401, 403) or "login_required" in low:
+        raise IGSessionError("Instagram session expire ho gaya hai.")
+    if r.status_code in (400, 404):
+        raise IGError("Post nahi mili, delete ho gayi, ya ye account us private profile ko follow nahi karta.")
+    raise IGError(f"Instagram API error (HTTP {r.status_code}).")
 
-    # NOTE: endpoint/param names apni API docs ke hisaab se adjust kar lena
-    endpoint = f"{API_URL}/instagram"
-    params = {"url": url, "api_key": API_KEY}
-    headers = {"x-api-key": API_KEY}
 
+def _node_url(node: dict):
+    vv = node.get("video_versions") or []
+    if vv:
+        best = max(vv, key=lambda v: (v.get("width") or 0) * (v.get("height") or 0))
+        return "video", best.get("url")
+    cands = (node.get("image_versions2") or {}).get("candidates") or []
+    if cands:
+        best = max(cands, key=lambda v: (v.get("width") or 0) * (v.get("height") or 0))
+        return "photo", best.get("url")
+    return None, None
+
+
+async def _from_api(media_id, folder: str, canonical: str) -> IGResult:
+    item = await _api_media(media_id)
+    nodes = item.get("carousel_media") or [item]
+    caption = ((item.get("caption") or {}).get("text") or "").strip().split("\n")[0]
+    res = IGResult(title=caption, url=canonical, total=len(nodes))
+    for i, node in enumerate(nodes[:MAX_ITEMS]):
+        kind, url = _node_url(node)
+        if not url:
+            continue
+        got = await _download_file(url, folder, i, kind)
+        if got:
+            res.items.append(got)
+    return res
+
+
+# ---------------------------------------------------------------- method 2: yt-dlp
+def _ytdlp_sync(url: str, folder: str, cookiefile: Optional[str]):
+    opts = {
+        "outtmpl": os.path.join(folder, "yd_%(autonumber)02d.%(ext)s"),
+        "format": "best[ext=mp4]/best",
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": False,
+        "socket_timeout": 30,
+        "retries": 3,
+    }
+    if cookiefile:
+        opts["cookiefile"] = cookiefile
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+    title = ""
+    if isinstance(info, dict):
+        title = ((info.get("description") or info.get("title") or "").strip().split("\n")[0])
+    return title
+
+
+async def _from_ytdlp(url: str, folder: str, canonical: str) -> Optional[IGResult]:
+    loop = asyncio.get_running_loop()
+    cookiefile = _write_cookiefile(folder)
     try:
-        async with aiohttp.ClientSession(headers=headers) as session:
-            async with session.get(
-                endpoint, params=params, timeout=aiohttp.ClientTimeout(total=60)
-            ) as r:
-                if r.status != 200:
-                    log.warning("API status %s", r.status)
-                    return []
-                data = await r.json(content_type=None)
-
-            urls = _collect_media_urls(data)
-            if not urls:
-                log.warning("API response me media URL nahi mila")
-                return []
-
-            tasks = [_fetch_file(session, u, out_dir, i) for i, u in enumerate(urls)]
-            results = await asyncio.gather(*tasks)
-            return [x for x in results if x]
+        title = await loop.run_in_executor(None, _ytdlp_sync, url, folder, cookiefile)
     except Exception as e:
-        log.warning("API fallback failed: %s", e)
-        return []
+        log.warning("yt-dlp failed: %s", str(e)[:300])
+        return None
+    finally:
+        if cookiefile:
+            try:
+                os.remove(cookiefile)
+            except OSError:
+                pass
+    items = []
+    for name in sorted(os.listdir(folder)):
+        full = os.path.join(folder, name)
+        low = name.lower()
+        if low.endswith(VIDEO_EXT):
+            if os.path.getsize(full) > MAX_FILE_MB * 1024 * 1024:
+                raise IGError(f"Video {MAX_FILE_MB}MB se badi hai, Telegram bot bhej nahi sakta.")
+            items.append(IGItem("video", full))
+        elif low.endswith(PHOTO_EXT):
+            items.append(IGItem("photo", full))
+    if not items:
+        return None
+    return IGResult(items=items[:MAX_ITEMS], title=title, url=canonical, total=len(items))
 
 
-# --------------------------------------------------------------------------
-# Public function
-# --------------------------------------------------------------------------
-async def download_instagram(url: str) -> List[Dict]:
-    """
-    Instagram reel / post / carousel / story download karo.
-    Returns: [{"path": str, "type": "video"|"photo"}, ...]
-    Empty list = fail. Upload ke baad cleanup(files) call karna.
-    """
-    url = _clean_url(extract_instagram_url(url) or url)
-    out_dir = _new_job_dir()
-
-    # Stories direct API se (yt-dlp ko login chahiye hota hai)
-    if "/stories/" not in url:
-        files = await _download_ytdlp(url, out_dir)
-        if files:
-            return files
-
-    files = await _download_api(url, out_dir)
-    if not files:
-        shutil.rmtree(out_dir, ignore_errors=True)
-    return files
+# ---------------------------------------------------------------- method 3: riteshyt extract API
+def _pick_from_formats(formats) -> Optional[str]:
+    best, best_score = None, None
+    for f in formats or []:
+        if not isinstance(f, dict) or not f.get("url"):
+            continue
+        typ = str(f.get("type") or "").lower()
+        m = re.search(r"(\d{3,4})\s*p", str(f.get("quality") or f.get("format_id") or ""), re.I)
+        h = int(m.group(1)) if m else int(f.get("height") or 0)
+        score = (typ == "video", f.get("has_audio") is not False, h, float(f.get("bitrate") or 0))
+        if best_score is None or score > best_score:
+            best, best_score = f["url"], score
+    return best
 
 
-# --------------------------------------------------------------------------
-# bot.py compatibility: from instagram import IG_RE, IGError, IGSessionError, fetch_instagram
-# --------------------------------------------------------------------------
-async def fetch_instagram(url: str, folder: Optional[str] = None) -> List[Dict]:
-    """
-    Returns: [{"path", "type": "video"|"photo", "kind": same, "caption": ""}, ...]
-    Fail hone par IGError raise karta hai (private/login wale case me IGSessionError).
-    """
-    files = await download_instagram(url)
-    if not files:
-        if "/stories/" in url:
-            raise IGSessionError("Story download nahi hui (login chahiye ya expire ho gayi).")
-        raise IGError("Download nahi ho paya. Post private ho sakta hai ya link galat hai.")
-
-    if folder:
-        os.makedirs(folder, exist_ok=True)
-        moved = []
-        for f in files:
-            dst = os.path.join(folder, os.path.basename(f["path"]))
-            shutil.move(f["path"], dst)
-            f["path"] = dst
-            moved.append(f)
-        files = moved
-
-    for f in files:
-        f["kind"] = f["type"]
-        f.setdefault("caption", "")
-    return files
+def _api_urls(data: dict) -> List[str]:
+    nodes = None
+    for key in ("items", "medias", "media", "carousel", "slides", "results", "children"):
+        v = data.get(key)
+        if isinstance(v, list) and v and all(isinstance(x, dict) for x in v):
+            nodes = v
+            break
+    urls = []
+    for n in nodes or [data]:
+        u = _pick_from_formats(n.get("formats")) or n.get("download_url") or n.get("url")
+        if isinstance(u, str) and u and u not in urls:
+            urls.append(u)
+    return urls
 
 
-# --------------------------------------------------------------------------
-# Quick test:  python insta.py <instagram_url>
-# --------------------------------------------------------------------------
+def _abs_api_url(u: str) -> str:
+    if u.startswith("/"):
+        u = urljoin(API_URL + "/", u.lstrip("/"))
+    p = urlparse(u)
+    if p.netloc == urlparse(API_URL).netloc and API_KEY:
+        q = parse_qs(p.query, keep_blank_values=True)
+        if not q.get("api_key"):
+            q["api_key"] = [API_KEY]
+            u = urlunparse(p._replace(query=urlencode(q, doseq=True)))
+    return u
+
+
+async def _from_extract(url: str, folder: str, canonical: str) -> Optional[IGResult]:
+    try:
+        async with httpx.AsyncClient(timeout=60, follow_redirects=True) as c:
+            r = await c.get(f"{API_URL}/api/platform/extract",
+                            params={"url": url, "api_key": API_KEY} if API_KEY else {"url": url})
+        if r.status_code != 200:
+            log.warning("extract HTTP %s %s", r.status_code, r.text[:200])
+            return None
+        data = r.json()
+    except Exception as e:
+        log.warning("extract failed: %r", e)
+        return None
+    if not isinstance(data, dict) or data.get("success") is False:
+        return None
+    hint = "video" if str(data.get("media_type") or "").lower() == "video" else "photo"
+    urls = _api_urls(data)
+    res = IGResult(title=str(data.get("title") or ""), url=canonical, total=len(urls))
+    for i, u in enumerate(urls[:MAX_ITEMS]):
+        got = await _download_file(_abs_api_url(u), folder, i, hint)
+        if got:
+            res.items.append(got)
+    return res if res.items else None
+
+
+# ---------------------------------------------------------------- public
+async def fetch_instagram(url: str, folder: str, all_slides: bool = False) -> IGResult:
+    """Carousel me hamesha saari slides (max 10) aati hain, all_slides sirf compatibility ke liye."""
+    os.makedirs(folder, exist_ok=True)
+    url = await _normalize(url)
+    kind, key, path_kind = _parse(url)
+    canonical = f"https://www.instagram.com/{path_kind}/{key}/" if kind == "post" else url
+
+    session_err: Optional[IGError] = None
+    last_err: Optional[IGError] = None
+
+    # 1) Instagram API + session
+    if HAS_SESSION and kind in ("post", "story"):
+        try:
+            media_id = key if kind == "story" else _shortcode_to_id(key)
+            res = await _from_api(media_id, folder, canonical)
+            if res.items:
+                return res
+        except IGSessionError as e:
+            session_err = e
+        except IGError as e:
+            last_err = e
+        except ValueError:
+            pass  # shortcode decode nahi hua
+        except Exception:
+            log.exception("instagram api failed")
+        _clear(folder)
+
+    # 2) yt-dlp (stories ke liye nahi)
+    if kind in ("post", "other"):
+        res = await _from_ytdlp(url, folder, canonical)
+        if res:
+            return res
+        _clear(folder)
+
+    # 3) riteshyt extract API
+    res = await _from_extract(url, folder, canonical)
+    if res:
+        return res
+    _clear(folder)
+
+    if session_err:
+        raise session_err
+    if last_err:
+        raise last_err
+    if kind == "story":
+        raise IGError("Story download nahi hui. Story ke liye bot owner ko Instagram session set karna padta hai.")
+    if HAS_SESSION:
+        raise IGError("Download nahi ho paya. Post delete ho gayi ho ya ye account us private profile ko follow nahi karta.")
+    raise IGError("Download nahi ho paya. Agar post private hai to bot owner ko Instagram session (IG_SESSIONID) set karna padega.")
+
+
+# ---------------------------------------------------------------- standalone test
 if __name__ == "__main__":
     import sys
+    import tempfile
 
-    logging.basicConfig(level=logging.INFO)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     if len(sys.argv) < 2:
-        print("Usage: python insta.py <instagram_url>")
+        print("Usage: python instagram.py <instagram_url>")
         sys.exit(1)
 
-    result = asyncio.run(download_instagram(sys.argv[1]))
-    for f in result:
-        print(f["type"], "->", f["path"])
-    if not result:
-        print("Download fail ho gaya")
+    async def _t():
+        tmp = tempfile.mkdtemp(prefix="igtest_")
+        print("session:", "YES" if HAS_SESSION else "NO")
+        try:
+            res = await fetch_instagram(sys.argv[1], tmp)
+            print("title:", res.title, "| total:", res.total)
+            for it in res.items:
+                print(it.kind, it.path, os.path.getsize(it.path), "bytes")
+        except IGError as e:
+            print("IGError:", e)
+
+    asyncio.run(_t())
