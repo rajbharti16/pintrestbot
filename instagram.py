@@ -7,14 +7,14 @@ bot.py ke saath exact match:
     res = await fetch_instagram(link, folder, all_slides=False)
     res.items[i].kind / .path ,  res.title ,  res.url ,  res.total
 
-Download order:
-  1) Instagram API + session  (sirf agar IG_SESSIONID / IG_COOKIES set ho)
-       -> photos, carousel (saari slides), stories, PRIVATE posts (jo account follow karta ho)
-  2) yt-dlp                   (public reels / videos, bina login)
-  3) api.riteshyt.in /api/platform/extract   (last fallback)
+Download order (Posts / Reels / Photos):
+  1) yt-dlp (BINA session)                -> public reels / videos
+  2) Public embed / OG (BINA session)     -> public photos / carousels
+  3) api.riteshyt.in /api/platform/extract -> API fallback (BINA session)
+  4) Instagram API + session              -> sirf last fallback (private posts / stories)
 
 Config Vars (Heroku -> Settings -> Config Vars):
-  IG_SESSIONID   = browser cookie 'sessionid' ki value   (sabse simple)
+  IG_SESSIONID   = browser cookie 'sessionid' ki value   (sirf private posts / stories ke liye)
   IG_COOKIES     = (optional) poori cookie file: Netscape text / JSON / "a=b; c=d"
   API_URL, API_KEY  (optional, fallback ke liye)
 
@@ -143,7 +143,7 @@ def _load_cookies() -> dict:
 
 COOKIES = _load_cookies()
 HAS_SESSION = bool(COOKIES.get("sessionid"))
-log.warning("Instagram session: %s", "SET" if HAS_SESSION else "NOT SET (photos/private posts ke liye IG_SESSIONID chahiye)")
+log.warning("Instagram session: %s", "SET" if HAS_SESSION else "NOT SET (stories/private posts ke liye IG_SESSIONID chahiye)")
 
 
 def _write_cookiefile(folder: str) -> Optional[str]:
@@ -295,86 +295,7 @@ async def _download_file(url: str, folder: str, idx: int, hint: str = "") -> Opt
         return None
 
 
-# ---------------------------------------------------------------- method 1: Instagram API + session
-async def _api_media(media_id) -> dict:
-    """Pehle web endpoint (web session ke saath match karta hai), phir app endpoint."""
-    web_headers = {
-        "User-Agent": UA_WEB,
-        "X-IG-App-ID": "936619743392459",
-        "X-ASBD-ID": "129477",
-        "X-Requested-With": "XMLHttpRequest",
-        "Referer": "https://www.instagram.com/",
-        "Accept-Language": "en-US",
-    }
-    if COOKIES.get("csrftoken"):
-        web_headers["X-CSRFToken"] = COOKIES["csrftoken"]
-    attempts = [
-        ("web", f"https://www.instagram.com/api/v1/media/{media_id}/info/", web_headers),
-        ("app", f"https://i.instagram.com/api/v1/media/{media_id}/info/", IG_HEADERS),
-    ]
-    err: Optional[IGError] = None
-    for tag, url, headers in attempts:
-        try:
-            async with httpx.AsyncClient(timeout=30, follow_redirects=True,
-                                         cookies=COOKIES, headers=headers) as c:
-                r = await c.get(url)
-        except Exception as e:
-            log.warning("ig api %s network error: %r", tag, e)
-            continue
-        low = r.text.lower()
-        if r.status_code == 200:
-            try:
-                items = (r.json() or {}).get("items") or []
-            except Exception:
-                items = []
-            if items:
-                log.info("ig api %s OK", tag)
-                return items[0]
-            log.warning("ig api %s: 200 par items khali | %s", tag, r.text[:200])
-            err = IGError("Post nahi mili.")
-            continue
-        log.warning("ig api %s HTTP %s | %s", tag, r.status_code, r.text[:200])
-        if "challenge" in low or "checkpoint" in low:
-            await _fire_dead_hook("challenge")
-            err = IGSessionError("Instagram account pe verification maanga hai.")
-        elif r.status_code in (401, 403) or "login_required" in low:
-            err = IGSessionError("Instagram session expire ho gaya hai.")
-        elif r.status_code in (400, 404):
-            err = err or IGError("Post nahi mili, delete ho gayi, ya ye account us private profile ko follow nahi karta.")
-        else:
-            err = err or IGError(f"Instagram API error (HTTP {r.status_code}).")
-    raise err or IGError("Instagram API se jawab nahi aaya.")
-
-
-def _node_url(node: dict):
-    vv = node.get("video_versions") or []
-    if vv:
-        best = max(vv, key=lambda v: (v.get("width") or 0) * (v.get("height") or 0))
-        return "video", best.get("url")
-    cands = (node.get("image_versions2") or {}).get("candidates") or []
-    if cands:
-        best = max(cands, key=lambda v: (v.get("width") or 0) * (v.get("height") or 0))
-        return "photo", best.get("url")
-    return None, None
-
-
-async def _from_api(media_id, folder: str, canonical: str) -> IGResult:
-    item = await _api_media(media_id)
-    nodes = item.get("carousel_media") or [item]
-    caption = ((item.get("caption") or {}).get("text") or "").strip().split("\n")[0]
-    res = IGResult(title=caption, url=canonical, total=len(nodes))
-    log.info("ig api: media_type=%s, nodes=%d", item.get("media_type"), len(nodes))
-    for i, node in enumerate(nodes[:MAX_ITEMS]):
-        kind, url = _node_url(node)
-        if not url:
-            continue
-        got = await _download_file(url, folder, i, kind)
-        if got:
-            res.items.append(got)
-    return res
-
-
-# ---------------------------------------------------------------- method 2: yt-dlp
+# ---------------------------------------------------------------- method 1: yt-dlp (BINA session)
 def _ytdlp_sync(url: str, folder: str, cookiefile: Optional[str]):
     opts = {
         "outtmpl": os.path.join(folder, "yd_%(autonumber)02d.%(ext)s"),
@@ -395,9 +316,9 @@ def _ytdlp_sync(url: str, folder: str, cookiefile: Optional[str]):
     return title
 
 
-async def _from_ytdlp(url: str, folder: str, canonical: str) -> Optional[IGResult]:
+async def _from_ytdlp(url: str, folder: str, canonical: str, use_cookies: bool = False) -> Optional[IGResult]:
     loop = asyncio.get_running_loop()
-    cookiefile = _write_cookiefile(folder)
+    cookiefile = _write_cookiefile(folder) if use_cookies else None
     try:
         title = await loop.run_in_executor(None, _ytdlp_sync, url, folder, cookiefile)
     except Exception as e:
@@ -424,7 +345,7 @@ async def _from_ytdlp(url: str, folder: str, canonical: str) -> Optional[IGResul
     return IGResult(items=items[:MAX_ITEMS], title=title, url=canonical, total=len(items))
 
 
-# ---------------------------------------------------------------- method 2b: public embed page (bina login, photos/carousel)
+# ---------------------------------------------------------------- method 2: public embed page (BINA session, photos/carousel)
 def _find_key(obj, key):
     if isinstance(obj, dict):
         if key in obj:
@@ -512,7 +433,7 @@ async def _from_embed(code: str, folder: str, canonical: str) -> Optional[IGResu
     return res if res.items else None
 
 
-# ---------------------------------------------------------------- method 2c: OpenGraph tags (crawler UA)
+# ---------------------------------------------------------------- method 2b: OpenGraph tags (BINA session)
 async def _from_og(url: str, folder: str, canonical: str) -> Optional[IGResult]:
     """Instagram crawlers (Facebook preview) ko og:image / og:video dikhata hai. Carousel me sirf pehli."""
     try:
@@ -547,7 +468,7 @@ async def _from_og(url: str, folder: str, canonical: str) -> Optional[IGResult]:
     return IGResult(items=[got], title=title.split("\n")[0], url=canonical, total=1)
 
 
-# ---------------------------------------------------------------- method 3: riteshyt extract API
+# ---------------------------------------------------------------- method 3: riteshyt extract API (BINA session)
 def _pick_from_formats(formats) -> Optional[str]:
     best, best_score = None, None
     for f in formats or []:
@@ -613,6 +534,85 @@ async def _from_extract(url: str, folder: str, canonical: str) -> Optional[IGRes
     return res if res.items else None
 
 
+# ---------------------------------------------------------------- method 4: Instagram API + session (private / stories fallback)
+async def _api_media(media_id) -> dict:
+    """Pehle web endpoint (web session ke saath match karta hai), phir app endpoint."""
+    web_headers = {
+        "User-Agent": UA_WEB,
+        "X-IG-App-ID": "936619743392459",
+        "X-ASBD-ID": "129477",
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": "https://www.instagram.com/",
+        "Accept-Language": "en-US",
+    }
+    if COOKIES.get("csrftoken"):
+        web_headers["X-CSRFToken"] = COOKIES["csrftoken"]
+    attempts = [
+        ("web", f"https://www.instagram.com/api/v1/media/{media_id}/info/", web_headers),
+        ("app", f"https://i.instagram.com/api/v1/media/{media_id}/info/", IG_HEADERS),
+    ]
+    err: Optional[IGError] = None
+    for tag, url, headers in attempts:
+        try:
+            async with httpx.AsyncClient(timeout=30, follow_redirects=True,
+                                         cookies=COOKIES, headers=headers) as c:
+                r = await c.get(url)
+        except Exception as e:
+            log.warning("ig api %s network error: %r", tag, e)
+            continue
+        low = r.text.lower()
+        if r.status_code == 200:
+            try:
+                items = (r.json() or {}).get("items") or []
+            except Exception:
+                items = []
+            if items:
+                log.info("ig api %s OK", tag)
+                return items[0]
+            log.warning("ig api %s: 200 par items khali | %s", tag, r.text[:200])
+            err = IGError("Post nahi mili.")
+            continue
+        log.warning("ig api %s HTTP %s | %s", tag, r.status_code, r.text[:200])
+        if "challenge" in low or "checkpoint" in low:
+            await _fire_dead_hook("challenge")
+            err = IGSessionError("Instagram account pe verification maanga hai.")
+        elif r.status_code in (401, 403) or "login_required" in low:
+            err = IGSessionError("Instagram session expire ho gaya hai.")
+        elif r.status_code in (400, 404):
+            err = err or IGError("Post nahi mili, delete ho gayi, ya ye account us private profile ko follow nahi karta.")
+        else:
+            err = err or IGError(f"Instagram API error (HTTP {r.status_code}).")
+    raise err or IGError("Instagram API se jawab nahi aaya.")
+
+
+def _node_url(node: dict):
+    vv = node.get("video_versions") or []
+    if vv:
+        best = max(vv, key=lambda v: (v.get("width") or 0) * (v.get("height") or 0))
+        return "video", best.get("url")
+    cands = (node.get("image_versions2") or {}).get("candidates") or []
+    if cands:
+        best = max(cands, key=lambda v: (v.get("width") or 0) * (v.get("height") or 0))
+        return "photo", best.get("url")
+    return None, None
+
+
+async def _from_api(media_id, folder: str, canonical: str) -> IGResult:
+    item = await _api_media(media_id)
+    nodes = item.get("carousel_media") or [item]
+    caption = ((item.get("caption") or {}).get("text") or "").strip().split("\n")[0]
+    res = IGResult(title=caption, url=canonical, total=len(nodes))
+    log.info("ig api: media_type=%s, nodes=%d", item.get("media_type"), len(nodes))
+    for i, node in enumerate(nodes[:MAX_ITEMS]):
+        kind, url = _node_url(node)
+        if not url:
+            continue
+        got = await _download_file(url, folder, i, kind)
+        if got:
+            res.items.append(got)
+    return res
+
+
 # ---------------------------------------------------------------- public
 async def fetch_instagram(url: str, folder: str, all_slides: bool = False) -> IGResult:
     """Carousel me hamesha saari slides (max 10) aati hain, all_slides sirf compatibility ke liye."""
@@ -624,55 +624,87 @@ async def fetch_instagram(url: str, folder: str, all_slides: bool = False) -> IG
     session_err: Optional[IGError] = None
     last_err: Optional[IGError] = None
 
-    # 1) Instagram API + session
-    if HAS_SESSION and kind in ("post", "story"):
-        try:
-            media_id = key if kind == "story" else _shortcode_to_id(key)
-            res = await _from_api(media_id, folder, canonical)
-            if res.items:
-                return res
-        except IGSessionError as e:
-            log.warning("ig api step: session error: %s", e)
-            session_err = e
-        except IGError as e:
-            log.warning("ig api step: %s", e)
-            last_err = e
-        except ValueError:
-            log.warning("shortcode decode nahi hua: %s", key)
-        except Exception:
-            log.exception("instagram api failed")
-        _clear(folder)
+    # ---- Stories: seedha session API (agar set ho), warna extract API
+    if kind == "story":
+        if HAS_SESSION:
+            try:
+                res = await _from_api(key, folder, canonical)
+                if res.items:
+                    return res
+            except IGSessionError as e:
+                log.warning("ig api story: session error: %s", e)
+                session_err = e
+            except IGError as e:
+                log.warning("ig api story: %s", e)
+                last_err = e
+            except Exception:
+                log.exception("instagram story api failed")
+            _clear(folder)
 
-    # 2) yt-dlp (stories ke liye nahi)
-    if kind in ("post", "other"):
-        res = await _from_ytdlp(url, folder, canonical)
+        res = await _from_extract(url, folder, canonical)
         if res:
             return res
         _clear(folder)
 
-    # 2b) public embed page (photos / carousel, bina login)
+        if session_err:
+            raise session_err
+        if last_err:
+            raise last_err
+        raise IGError("Story download nahi hui. Story ke liye bot owner ko Instagram session set karna padta hai.")
+
+    # ---- Public Posts / Reels / Photos (BINA session)
+    # 1) yt-dlp bina cookies ke
+    if kind in ("post", "other"):
+        res = await _from_ytdlp(url, folder, canonical, use_cookies=False)
+        if res:
+            log.info("ig: downloaded via yt-dlp (no session)")
+            return res
+        _clear(folder)
+
+    # 2) Public embed + OG bina cookies ke (photos / carousels ke liye)
     if kind == "post":
         res = await _from_embed(key, folder, canonical)
         if res:
+            log.info("ig: downloaded via embed (no session)")
             return res
         _clear(folder)
         res = await _from_og(canonical, folder, canonical)
         if res:
+            log.info("ig: downloaded via og (no session)")
             return res
         _clear(folder)
 
-    # 3) riteshyt extract API
+    # 3) riteshyt extract API fallback (bina session)
     res = await _from_extract(url, folder, canonical)
     if res:
+        log.info("ig: downloaded via extract API (no session)")
         return res
     _clear(folder)
+
+    # 4) Last fallback: Instagram API + session (sirf tab jab upar ke saare fail ho jayein, e.g. private post)
+    if HAS_SESSION and kind == "post":
+        try:
+            media_id = _shortcode_to_id(key)
+            res = await _from_api(media_id, folder, canonical)
+            if res.items:
+                log.info("ig: downloaded via session API (fallback)")
+                return res
+        except IGSessionError as e:
+            log.warning("ig api fallback: session error: %s", e)
+            session_err = e
+        except IGError as e:
+            log.warning("ig api fallback: %s", e)
+            last_err = e
+        except ValueError:
+            log.warning("shortcode decode nahi hua: %s", key)
+        except Exception:
+            log.exception("instagram api fallback failed")
+        _clear(folder)
 
     if session_err:
         raise session_err
     if last_err:
         raise last_err
-    if kind == "story":
-        raise IGError("Story download nahi hui. Story ke liye bot owner ko Instagram session set karna padta hai.")
     if HAS_SESSION:
         raise IGError("Download nahi ho paya. Post delete ho gayi ho ya ye account us private profile ko follow nahi karta.")
     raise IGError("Download nahi ho paya. Agar post private hai to bot owner ko Instagram session (IG_SESSIONID) set karna padega.")
