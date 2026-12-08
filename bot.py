@@ -5,14 +5,12 @@ import os
 import re
 import shutil
 import tempfile
-import time
 
 from config import BOT_TOKEN, CHANNEL_URL, MAX_FILE_MB, MAX_PARALLEL, OWNER_IDS, OWNER_URL, eid, em
 import youtube as yt
 from bigupload import BigUploader
 from broadcast import Broadcaster
-import instagram as ig
-from instagram import IG_RE, IGError, IGSessionError, fetch_instagram
+from instagram import IG_RE, IGError, fetch_instagram
 from pinterest import ID_RE, PIN_RE, PinError, download, fetch_media
 from tg import Tg, TgError, btn
 
@@ -21,7 +19,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)  # URLs contain the bot tok
 log = logging.getLogger("pinbot")
 
 tg = Tg(BOT_TOKEN)
-BUILD = "2026-11-14-yt-api-v1"  # shows in the logs so you can confirm which code is deployed
+BUILD = "2026-12-08-ig-ytdlp-only"  # shows in the logs so you can confirm which code is deployed
 bc = Broadcaster(tg)
 big = BigUploader()
 BOT = {"username": ""}
@@ -37,7 +35,7 @@ def start_text(name: str = "") -> str:
         f"Instagram, Pinterest ya YouTube ka link bhejo, main turant video / photo "
         f"download karke de dunga.\n\n"
         f"<blockquote>"
-        f"{em('ok', '✅')} <b>Instagram</b> — Reels, Posts, Stories\n"
+        f"{em('ok', '✅')} <b>Instagram</b> — Public Reels aur Posts\n"
         f"{em('ok', '✅')} <b>Pinterest</b> — Video, Photo, GIF (bina audio ka option bhi)\n"
         f"{em('ok', '✅')} <b>YouTube</b> — Video (360p / 720p) aur MP3\n"
         f"{em('ok', '✅')} <b>Groups</b> — link daalo, video turant aa jayegi"
@@ -54,7 +52,8 @@ def help_text() -> str:
         f"3. Link yaha (ya group me) bhej do\n\n"
         f"{em('ok', '✅')} Video, photo, GIF aur carousel support hain.\n"
         f"🔇 Pinterest video ke neeche <b>No Audio</b> button se bina music ki video mil jayegi.\n"
-        f"{em('warn', '⚠️')} Story ke liye bot owner ko Instagram session set karna padta hai."
+        f"{em('warn', '⚠️')} Instagram ki sirf public posts / reels download hoti hain. "
+        f"Private posts aur stories support nahi hain."
     )
 
 
@@ -107,19 +106,6 @@ async def on_message(m: dict):
 
     await bc.track(m)  # remember users / groups for broadcast
     if await bc.handle(m):  # /broadcast, /stats (owner only)
-        return
-
-    # helper: send a premium emoji to the bot and it replies with its id
-    ids = [
-        e["custom_emoji_id"]
-        for e in (m.get("entities") or [])
-        if e.get("type") == "custom_emoji"
-    ]
-    if ids:
-        await tg.call(
-            "sendMessage", chat_id=chat_id, parse_mode="HTML",
-            text="\n".join(f"<code>{i}</code>" for i in ids),
-        )
         return
 
     if text.startswith(("/start", "/help")):
@@ -299,48 +285,6 @@ async def send_media(chat_id, kind, path, caption, markup, reply_to):
         await tg.call("sendDocument", file=("document", path), **args)
 
 
-_ig_notice = {"t": 0.0}
-
-
-async def notify_ig_session_dead(reason=None):
-    """DM the owner(s) at most once every 6 hours."""
-    if time.time() - _ig_notice["t"] < 6 * 3600:
-        return
-    _ig_notice["t"] = time.time()
-    if reason == "challenge":
-        text = ("Instagram ne account pe verification (challenge) maanga hai.\n\n"
-                "Us dummy account ko browser ya phone me kholo aur 'This was me' confirm karo. "
-                "Phir naya login do: Heroku -> Settings -> Config Vars me IG_COOKIES "
-                "(ya IG_SESSIONID) update karo.")
-    else:
-        text = None
-    for oid in OWNER_IDS:
-        try:
-            await tg.call(
-                "sendMessage", chat_id=oid,
-                text=text or "Instagram session logout / expire ho gaya.\n\n"
-                     "Abhi public reels bina login ke try hongi, par stories band hain.\n"
-                     "Naya login do: Heroku -> Settings -> Config Vars me IG_COOKIES "
-                     "(ya IG_SESSIONID) update karo. Dyno khud restart ho jayega.",
-            )
-        except TgError:
-            pass
-
-
-async def ig_watchdog():
-    """Every hour: check the Instagram session so the owner hears about a logout early."""
-    await asyncio.sleep(30)
-    while True:
-        try:
-            await ig.watchdog_once()
-        except Exception:
-            log.exception("instagram watchdog failed")
-        await asyncio.sleep(3600)
-
-
-bg_tasks = []
-
-
 async def handle_instagram(m: dict, link: str):
     chat_id = m["chat"]["id"]
     uid = (m.get("from") or {}).get("id")
@@ -377,8 +321,6 @@ async def handle_instagram(m: dict, link: str):
                 m["message_id"],
             )
     except (IGError, TgError) as e:
-        if isinstance(e, IGSessionError):
-            await notify_ig_session_dead()
         await tg.call(
             "sendMessage", chat_id=chat_id, parse_mode="HTML",
             text=f"{em('err', '❌')} {html.escape(str(e))}",
@@ -673,8 +615,6 @@ async def main():
         log.exception("MTProto uploader failed to start, big files will go in parts")
     await tg.call("deleteWebhook")
     log.info("Started as @%s (build %s)", me["username"], BUILD)
-    ig.set_dead_hook(notify_ig_session_dead)
-    bg_tasks.append(asyncio.create_task(ig_watchdog()))
     offset = 0
     while True:
         try:
